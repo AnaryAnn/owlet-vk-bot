@@ -97,7 +97,11 @@ def save_choice(peer, week, payload, name, reference_fact, fact):
             found = next(((index, q) for index, ident, q in records if ident == key), None)
             existing = found[1] if found else None
             used = cancellations(existing)
-            if payload.get('attempt', 0) != used:
+            attempt = payload.get('attempt', 0)
+            if (payload['pq'] == 'cancel' and existing and existing['status'] == 'cancelled'
+                    and attempt == used - 1):
+                return existing
+            if attempt != used:
                 raise ValueError('Эта кнопка устарела. Открой «Квест» заново.')
             if payload['pq'] == 'cancel':
                 if not found:
@@ -130,6 +134,27 @@ def save_choice(peer, week, payload, name, reference_fact, fact):
             write = update(tab, found[0], 1, [encoded(quest)]) if found else append(tab, [key, encoded(quest)])
             api.batch(ARTIFACTS_ID, [write])
             return quest
+
+
+def save_choice_with_retry(peer, week, payload, name, reference_fact, fact, send):
+    deadline = time.monotonic() + 300
+    notified = False
+    while True:
+        try:
+            return save_choice(peer, week, payload, name, reference_fact, fact)
+        except (Busy, Uncertain) as exc:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            logging.warning('PERSONAL_QUEST_WRITE_RETRY action=%s error=%s',
+                            payload['pq'], type(exc).__name__)
+            if not notified:
+                try:
+                    send(peer, '🦉 Таблица занята. Я сам повторю попытку.')
+                except Exception:
+                    logging.warning('PERSONAL_QUEST_PROGRESS_SEND_FAILED')
+                notified = True
+            time.sleep(min(remaining, 4 + random.random()))
 
 
 def award(api, quest):
@@ -299,7 +324,7 @@ def handle_message(message, send):
 
         if quest:
             if action == 'cancel':
-                save_choice(peer, week, payload, quest['name'], None, 0)
+                save_choice_with_retry(peer, week, payload, quest['name'], None, 0, send)
                 send(peer, '🦉 Квест отменён. Нажми «Квест», чтобы выбрать новый.', keyboard=menu())
                 return True
             snapshot = read_stats_history()
@@ -337,7 +362,7 @@ def handle_message(message, send):
                 label, increment, rarity = LEVELS[level]
                 target = max(reference_fact, fact) + increment
                 if action == 'accept':
-                    quest = save_choice(peer, week, payload, people[0], reference_fact, fact)
+                    quest = save_choice_with_retry(peer, week, payload, people[0], reference_fact, fact, send)
                 if not quest:
                     changed = 'Цель обновилась. Проверь её и подтверди снова.\n\n' if action == 'accept' else ''
                     inline(f'{changed}{label} квест · {target:g} мышей до {week["endDisplay"]}\n'
