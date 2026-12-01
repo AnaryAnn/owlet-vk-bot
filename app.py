@@ -2303,6 +2303,8 @@ def recover_configured_reports():
         app.logger.exception('REPORT_RECOVERY_PARTICIPANTS_FAILED')
         return
     for index, (event_id, name, plan, fact, received, peer_id) in enumerate(reports, 1):
+        if index > 1:
+            time.sleep(15)
         try:
             report_id = f'vk-{event_id}'
             matches = {str(name)} if isinstance(name, int) else {str(person['vkId']) for person in participants
