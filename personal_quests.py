@@ -10,6 +10,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from statistics import mean, median
 
+import requests
+
 from card_exchange import button, menu, rarity_key
 from native_storage import stats_get
 from native_treasury import PREFIX, count, valid_id
@@ -19,6 +21,9 @@ from website_store import ARTIFACTS_ID, Busy, Sheets, Uncertain, append, stamp, 
 TAB = '_PersonalQuests'
 MAX_CANCELLATIONS = 2
 REWARD_COUNT = 3
+# Finalizing a quest and marking its notification can use six Sheets writes.
+# Leave write quota for incoming reports while closing a full week's quests.
+QUEST_CLOSE_INTERVAL = 12
 HEMSTITCH_MICE = 110
 RANGE = f"'{TAB}'!A2:B"
 LEVELS = {'E': ('Лёгкий', 2, 'обычный'), 'M': ('Средний', 5, 'необычный'),
@@ -260,7 +265,9 @@ def process_closed(send):
         return
     history = {w['weekStart']: w for w in read_stats_history()['weeks']} if any(
         q['status'] == 'active' for _, q in pending) else {}
-    for key, quest in pending:
+    for index, (key, quest) in enumerate(pending):
+        if index:
+            time.sleep(QUEST_CLOSE_INTERVAL)
         try:
             if quest['status'] == 'active':
                 week = history.get(quest['week'])
@@ -272,6 +279,11 @@ def process_closed(send):
                 send(quest['peer'], message, attachment=photo, random_id=f'personal-quest-finish:{key}')
                 mark_delivered(key)
                 logging.warning('PERSONAL_QUEST_FINALIZED key=%s status=%s', key, quest['status'])
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 429:
+                logging.warning('PERSONAL_QUEST_CLOSE_RATE_LIMIT')
+                return
+            logging.exception('PERSONAL_QUEST_FINISH_RETRY key=%s', key)
         except Exception:
             logging.exception('PERSONAL_QUEST_FINISH_RETRY key=%s', key)
 
