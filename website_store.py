@@ -332,18 +332,58 @@ class Sheets:
                 release = self._release_requests(lock_id, lock_key, owner)
                 # Retrying this owner-qualified deletion cannot remove a later
                 # writer's lock, even if Google applies a delayed first delete.
-                for attempt in range(3):
+                stats_release = lock_key == STATS_LOCK_KEY
+                delays = (1, 3, 10, 30, 30) if stats_release else (.2, .4)
+                for attempt in range(len(delays) + 1):
                     try:
                         self.batch(book, release)
                         self.uncertain = False
                         break
-                    except Uncertain:
-                        if attempt == 2:
+                    except (Uncertain, requests.HTTPError) as exc:
+                        if isinstance(exc, requests.HTTPError) and not (
+                                stats_release and exc.response is not None
+                                and exc.response.status_code == 429):
                             raise
-                        time.sleep(.2 * (2 ** attempt))
+                        if attempt == len(delays):
+                            raise
+                        time.sleep(delays[attempt])
+
+
+def recover_configured_stats_lock():
+    expiry = os.environ.get('OWLET_STATS_UNLOCK_UNTIL')
+    if not expiry or time.time() >= int(expiry):
+        return
+
+    def current_owner(api):
+        entries = api.get(STATS_LOCK_BOOK, fields='developerMetadata').get('developerMetadata', [])
+        return next((entry.get('metadataValue') for entry in entries
+                     if entry.get('metadataId') == STATS_LOCK_ID
+                     and entry.get('metadataKey') == STATS_LOCK_KEY), None)
+
+    with _session(write=True) as session:
+        owner = current_owner(Sheets(session))
+    if not owner:
+        logging.warning('STATS_LOCK_RECOVERY_ALREADY_FREE')
+        return
+    time.sleep(240)
+    with _STATS_WRITERS, _session(write=True) as session:
+        api = Sheets(session)
+        if current_owner(api) == owner:
+            api.batch(STATS_LOCK_BOOK, api._release_requests(STATS_LOCK_ID, STATS_LOCK_KEY, owner))
+            logging.warning('STATS_LOCK_RECOVERY_RELEASED')
+        else:
+            logging.warning('STATS_LOCK_RECOVERY_OWNER_CHANGED')
 
 
 def check_artifact_lock():
+    if os.environ.get('OWLET_STATS_UNLOCK_UNTIL'):
+        def recover():
+            try:
+                recover_configured_stats_lock()
+            except Exception:
+                logging.exception('STATS_LOCK_RECOVERY_FAILED')
+
+        threading.Thread(target=recover, daemon=True, name='stats-lock-recovery').start()
     for attempt in range(21):
         try:
             with _session(write=True) as session:
