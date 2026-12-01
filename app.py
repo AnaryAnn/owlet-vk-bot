@@ -2210,6 +2210,77 @@ def run_pending_card_draws():
         time.sleep(30)
 
 
+def resolve_failed_report_messages(entries):
+    """Match failed callback events to their original VK messages."""
+    if not entries:
+        return []
+
+    def fetch(method, **params):
+        response = requests.post(f'https://api.vk.com/method/{method}', data={
+            'access_token': VK_TOKEN, 'v': '5.199', **params,
+        }, timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+        if 'error' in payload:
+            raise RuntimeError(f"VK {method} error code {payload['error'].get('error_code')}")
+        return payload['response']['items']
+
+    private_ids = [str(message_id) for _, peer, message_id, _, _ in entries
+                   if peer < 2000000000 and message_id]
+    private = {}
+    if private_ids:
+        try:
+            private = {int(item['id']): item for item in
+                       fetch('messages.getById', message_ids=','.join(private_ids))}
+        except Exception:
+            app.logger.exception('REPORT_RECOVERY_PRIVATE_LOOKUP_FAILED')
+    history = {}
+    for peer in {peer for _, peer, _, _, _ in entries if peer >= 2000000000}:
+        oldest = min(received for _, p, _, received, _ in entries if p == peer)
+        history[peer] = []
+        try:
+            for offset in range(0, 1000, 200):
+                items = fetch('messages.getHistory', peer_id=peer, count=200, offset=offset)
+                history[peer].extend(items)
+                if len(items) < 200 or min(int(item['date']) for item in items) < oldest - 15:
+                    break
+        except Exception:
+            app.logger.exception('REPORT_RECOVERY_CHAT_LOOKUP_FAILED')
+
+    reports = []
+    for event_id, peer, message_id, received, expected in entries:
+        matches = {}
+        candidates = history.get(peer, []) if peer >= 2000000000 else [private.get(message_id) or {}]
+        for item in candidates:
+            sender = int(item.get('from_id') or 0)
+            sent = int(item.get('date') or 0)
+            if sender <= 0 or int(item.get('peer_id') or 0) != peer or abs(received - sent) > 15:
+                continue
+            text = (item.get('text') or '').strip()
+            if peer >= 2000000000:
+                tagged = text_after_bot_tag(text)
+                if tagged is None and not PLAIN_REPORT_RE.fullmatch(text):
+                    continue
+                pair = re.search(r'(\d+)\s*,\s*(\d+)\s*$', tagged if tagged is not None else text)
+            else:
+                if sender != peer:
+                    continue
+                pair = PAIR_RE.fullmatch(text)
+            if not pair:
+                continue
+            values = list(map(int, pair.groups()))
+            if expected is not None and values != expected:
+                continue
+            key = item.get('conversation_message_id') or item.get('id')
+            matches[key] = (event_id, sender, *values, sent, peer)
+        if len(matches) == 1:
+            reports.append(next(iter(matches.values())))
+        else:
+            app.logger.warning('REPORT_RECOVERY_SOURCE_UNRESOLVED report_id=vk-%s matches=%s',
+                               event_id, len(matches))
+    return reports
+
+
 def recover_configured_reports():
     raw = os.environ.get('OWLET_REPORT_RECOVERY', '')
     if not raw:
@@ -2219,18 +2290,22 @@ def recover_configured_reports():
     config = json.loads(raw)
     if time.time() >= config['expires'] or current_week()['start'] != config['week']:
         return
-    time.sleep(8)
-    reports = config['reports']
+    time.sleep(250 if os.environ.get('OWLET_STATS_UNLOCK_UNTIL') else 8)
+    reports = [(*row, STATS_PEER_ID) for row in config.get('reports', [])]
+    resolved = resolve_failed_report_messages(config.get('messages', []))
+    resolved_ids = {row[0] for row in resolved}
+    reports = [row for row in reports if row[0] not in resolved_ids] + resolved
+    reports.sort(key=lambda row: row[4])
     try:
         stats = google_get({'action': 'stats'})
         participants = stats['participants']
     except Exception:
         app.logger.exception('REPORT_RECOVERY_PARTICIPANTS_FAILED')
         return
-    for index, (event_id, name, plan, fact, received) in enumerate(reports, 1):
+    for index, (event_id, name, plan, fact, received, peer_id) in enumerate(reports, 1):
         try:
             report_id = f'vk-{event_id}'
-            matches = {str(person['vkId']) for person in participants
+            matches = {str(name)} if isinstance(name, int) else {str(person['vkId']) for person in participants
                        if str(person.get('vkId', '')).isdigit()
                        and person['name'].casefold().split() == name.casefold().split()}
             if not matches:
@@ -2250,19 +2325,19 @@ def recover_configured_reports():
                 updated = None
             if updated is not None and updated.timestamp() > received:
                 continue
-            result = google_save_report(user_id, plan, fact, report_id, artifact_peer_id=STATS_PEER_ID)
+            result = google_save_report(user_id, plan, fact, report_id, artifact_peer_id=peer_id)
             if not result.get('success'):
                 raise RuntimeError('Report save was not confirmed')
-            app.logger.warning('REPORT_RECOVERY_SAVED index=%s', index)
+            app.logger.warning('REPORT_RECOVERY_SAVED index=%s report_id=%s', index, report_id)
             random_id = (int.from_bytes(hashlib.sha256(
                 f'report-confirmation:{report_id}'.encode()).digest()[:4], 'big') & 0x7fffffff) or 1
             confirmation = send_report_confirmation_background(
-                STATS_PEER_ID, user_id, result['name'], plan, fact, report_id,
+                peer_id, user_id, result['name'], plan, fact, report_id,
                 bool(result.get('artifactEligible') and not result.get('artifactPeerId')),
                 random_id=random_id)
             if confirmation is None:
                 raise RuntimeError('VK did not confirm report notification')
-            mark_event_async(event_id, user_id, STATS_PEER_ID)
+            mark_event_async(event_id, user_id, peer_id)
             app.logger.warning('REPORT_RECOVERY_CONFIRMED index=%s', index)
         except Exception:
             app.logger.exception('REPORT_RECOVERY_FAILED index=%s', index)
@@ -2283,4 +2358,3 @@ if os.environ.get('RENDER') == 'true':
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
-
