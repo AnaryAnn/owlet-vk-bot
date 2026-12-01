@@ -15,7 +15,7 @@ import threading
 import uuid
 from urllib.parse import quote
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import requests
@@ -31,6 +31,8 @@ STATS_LOCK_KEY = 'owlet_stats_write_v2'
 STATS_LOCK_BOOK = os.environ.get('STATS_LOCK_SPREADSHEET_ID') or os.environ.get('QUEST_SPREADSHEET_ID') or ARTIFACTS_ID
 BASE = 'https://sheets.googleapis.com/v4/spreadsheets/'
 _STATS_WRITERS = threading.RLock()
+_ARTIFACT_BONUS_LOCK = threading.Lock()
+_ARTIFACT_BONUS_CACHE = None
 _ARTIFACT_LOCK_OBSERVATIONS = {}
 _ARTIFACT_OBSERVATIONS_LOCK = threading.Lock()
 _DIGEST_LOCK_ID = 1937152403
@@ -451,9 +453,11 @@ def save_report(api, name, plan, fact, report_id, *, artifact_peer_id=None):
             'artifactEligible': fact > previous_fact, 'changed': bool(changed),
             'artifactStatus': 'pending' if fact > previous_fact else 'skipped',
             'notificationStatus': 'pending' if changed else 'skipped'}
+        if result['artifactEligible']:
+            result['weeklyArtifactBonus'] = True
+            result['artifactChance'] = artifact_chance(plan, fact)
         if result['artifactEligible'] and artifact_peer_id:
             result['artifactPeerId'] = int(artifact_peer_id)
-            result['artifactChance'] = artifact_chance(plan, fact)
         journal_row = len(journal) + 1
         # Строка отчёта и защита от повтора — одна атомарная запись Google.
         api.batch(SHEET_ID, [update(tabs[title]['sheetId'], index, 1, [plan, fact, stamp() if changed else old[3]]),
@@ -497,8 +501,61 @@ def log_artifact_result(report_id, result, *, replayed=False):
                     (result.get('artifact') or {}).get('id'), replayed)
 
 
+def weekly_artifact_bonus_names(week):
+    """Read the six completed calendar weeks outside the write locks."""
+    global _ARTIFACT_BONUS_CACHE
+    start = date.fromisoformat(week['start'])
+    with _ARTIFACT_BONUS_LOCK:
+        cached = _ARTIFACT_BONUS_CACHE
+        if cached and cached[0] == start and time.monotonic() < cached[1]:
+            return cached[2]
+
+        with _session() as session:
+            reader = Sheets(session)
+            tabs = reader.tabs(SHEET_ID)
+            titles = []
+            for offset in range(1, 7):
+                first = start - timedelta(weeks=offset)
+                last = first + timedelta(days=6)
+                title = f'{first:%d.%m}-{last:%d.%m.%y}'
+                if title in tabs:
+                    titles.append(title)
+            participants, goal_rows, *history = reader.values(SHEET_ID, [
+                "'Участники'!A2:C", f"{_quote(week['sheetName'])}!B2",
+                *(f'{_quote(title)}!A8:C' for title in titles),
+            ])
+
+        active = {str(row[0]).strip() for row in participants if row and str(row[0]).strip()
+                  and (len(row) < 3 or str(row[2]).strip().lower() != 'выбыл')}
+        goal = _number(goal_rows[0][0]) if goal_rows and goal_rows[0] else 0
+        facts = {}
+        for rows in history:
+            weekly = {}
+            duplicates = set()
+            for row in rows:
+                if len(row) >= 3 and str(row[2]).strip():
+                    name = str(row[0]).strip()
+                    if name in weekly:
+                        duplicates.add(name)
+                    elif name in active:
+                        weekly[name] = _number(row[2])
+            for name in weekly.keys() - duplicates:
+                facts.setdefault(name, []).append(weekly[name])
+
+        # Compare before rounding to the one decimal shown in the statistics.
+        eligible = frozenset(name for name, values in facts.items()
+                             if goal > 0 and sum(values) * len(active) >= goal * len(values))
+        _ARTIFACT_BONUS_CACHE = (start, time.monotonic() + 300, eligible)
+        return eligible
+
+
 def artifact_drop(api, report, rng=None):
     rng = rng or random.SystemRandom()
+    chance = report.get('artifactChance')
+    if chance is None:
+        chance = artifact_chance(report['plan'], report['fact'])
+    if report.get('weeklyArtifactBonus') and report['name'] in weekly_artifact_bonus_names(report['week']):
+        chance = min(1.0, chance * 2)
     with api.locked(ARTIFACTS_ID):
         log_id = api.ensure_tab(ARTIFACTS_ID, '_ArtifactDrops',
             ['report_id', 'timestamp', 'vk_id', 'name', 'plan', 'fact', 'chance', 'result_json'])
@@ -508,8 +565,6 @@ def artifact_drop(api, report, rng=None):
                 result = json.loads(row[7])
                 log_artifact_result(report['requestId'], result, replayed=True)
                 return result
-        chance = (report['artifactChance'] if 'artifactChance' in report else
-                  artifact_chance(report['plan'], report['fact']))
         result = {'success': True, 'attempted': True, 'dropped': False, 'chance': chance}
         writes = []
         if rng.random() < chance:
