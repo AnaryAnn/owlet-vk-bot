@@ -183,8 +183,14 @@ class Sheets:
                     sid = operation['sheetId']
                     title = tabs[sid]
                     if title not in next_rows:
-                        existing = self.values(book, [f"{_quote(title)}!A:{column(properties[sid]['columnCount'] - 1)}"])[0]
-                        next_rows[title] = len(existing)
+                        grid = self.get(book, ranges=f"{_quote(title)}!A:{column(properties[sid]['columnCount'] - 1)}",
+                                        includeGridData='true',
+                                        fields='sheets(data(startRow,rowData(values(userEnteredValue)))')
+                        next_rows[title] = max((block.get('startRow', 0) + index
+                            for sheet in grid.get('sheets', []) for block in sheet.get('data', [])
+                            for index, row in enumerate(block.get('rowData', []), 1)
+                            if any(cell.get('userEnteredValue') for cell in row.get('values', []))),
+                            default=0)
         for operation, rows, is_append in prepared:
             start = operation if is_append else operation['start']
             title = tabs[start['sheetId']]
@@ -442,9 +448,9 @@ def save_report(api, name, plan, fact, report_id, *, artifact_peer_id=None):
             tabs = api.tabs(SHEET_ID)
         rows = api.values(SHEET_ID, [f'{_quote(title)}!A8:D'])[0]
         matches = [(i + 7, r) for i, r in enumerate(rows) if r and str(r[0]).strip() == name]
-        if len(matches) != 1:
-            raise Busy('Строка участника отсутствует или неоднозначна. Нужна синхронизация')
-        index, old = matches[0]
+        if len(matches) > 1:
+            raise Busy('Строка участника неоднозначна. Нужна синхронизация')
+        index, old = matches[0] if matches else (None, [])
         previous_fact = _number(old[2]) if len(old) > 2 else 0
         previous_plan = _number(old[1]) if len(old) > 1 else 0
         changed = len(old) < 4 or not old[3] or previous_plan != plan or previous_fact != fact
@@ -460,8 +466,10 @@ def save_report(api, name, plan, fact, report_id, *, artifact_peer_id=None):
             result['artifactPeerId'] = int(artifact_peer_id)
         journal_row = len(journal) + 1
         # Строка отчёта и защита от повтора — одна атомарная запись Google.
-        api.batch(SHEET_ID, [update(tabs[title]['sheetId'], index, 1, [plan, fact, stamp() if changed else old[3]]),
-            append(journal_id, [report_id, digest, json.dumps(result, ensure_ascii=False)])])
+        cells = [plan, fact, stamp() if changed else old[3]]
+        sheet_id = tabs[title]['sheetId']
+        write = append(sheet_id, [name, *cells]) if index is None else update(sheet_id, index, 1, cells)
+        api.batch(SHEET_ID, [write, append(journal_id, [report_id, digest, json.dumps(result, ensure_ascii=False)])])
         return result, journal_id, journal_row
 
 
