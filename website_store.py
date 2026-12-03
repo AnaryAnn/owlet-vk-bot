@@ -185,7 +185,7 @@ class Sheets:
                     if title not in next_rows:
                         grid = self.get(book, ranges=f"{_quote(title)}!A:{column(properties[sid]['columnCount'] - 1)}",
                                         includeGridData='true',
-                                        fields='sheets(data(startRow,rowData(values(userEnteredValue)))')
+                                        fields='sheets(data(startRow,rowData(values(userEnteredValue))))')
                         next_rows[title] = max((block.get('startRow', 0) + index
                             for sheet in grid.get('sheets', []) for block in sheet.get('data', [])
                             for index, row in enumerate(block.get('rowData', []), 1)
