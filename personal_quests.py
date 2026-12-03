@@ -33,6 +33,22 @@ HONESTY = ('ПРОТОКОЛ ЧЕСТНОГО ПРИКЛЮЧЕНИЯ! Перед
            'Квест предназначен для новых подвигов. Я тебе доверяю!')
 
 
+def mouse_count(value):
+    last_two = int(value) % 100
+    last_digit = last_two % 10
+    if value != int(value):
+        noun = 'мыши'
+    elif 11 <= last_two <= 14:
+        noun = 'мышей'
+    elif last_digit == 1:
+        noun = 'мышь'
+    elif 2 <= last_digit <= 4:
+        noun = 'мыши'
+    else:
+        noun = 'мышей'
+    return f'{value:g} {noun}'
+
+
 def report_for(week, name):
     reports = [row for row in week.get('records', [])
                if row.get('factEntered') and row['name'].casefold() == name.casefold()]
@@ -241,7 +257,7 @@ def finish_message(quest):
     story = CATALOG[quest['story']]
     title = 'Квест выполнен!' if quest['status'] == 'success' else 'Квест завершён'
     message = f"🦉 {title} «{story['title']}»\n{story[quest['status']]}\n\n"
-    message += f"Итог: {quest['final_fact']:g} из {quest['target']:g} мышей."
+    message += f"Итог: {mouse_count(quest['final_fact'])} из {quest['target']:g}."
     rewards = quest.get('rewards') or ([quest['reward']] if quest.get('reward') else [])
     photos = []
     for reward in rewards:
@@ -377,7 +393,7 @@ def handle_message(message, send):
                     quest = save_choice_with_retry(peer, week, payload, people[0], reference_fact, fact, send)
                 if not quest:
                     changed = 'Цель обновилась. Проверь её и подтверди снова.\n\n' if action == 'accept' else ''
-                    inline(f'{changed}{label} квест · {target:g} мышей до {week["endDisplay"]}\n'
+                    inline(f'{changed}{label} квест · {mouse_count(target)} до {week["endDisplay"]}\n'
                            f'Награда за успех: {REWARD_COUNT} карточки · {rarity}.\n\n{HONESTY}',
                            [button('Принять квест', pq='accept', week=week['start'], level=level, target=target,
                                    attempt=used, hemstitch_week=adjusted_week)])
@@ -386,7 +402,7 @@ def handle_message(message, send):
                 base = max(reference_fact, fact)
                 adjusted_note = 'Вычел 110 мышей за мережку из расчёта нормы.\n\n' if adjusted_week else ''
                 buttons = [
-                    button(f'{label} · {base + increment:g} мышей', pq='offer', week=week['start'],
+                    button(f'{label} · {mouse_count(base + increment)}', pq='offer', week=week['start'],
                            level=level, attempt=used, hemstitch_week=adjusted_week)
                     for level, (label, increment, _) in LEVELS.items()
                 ]
@@ -399,7 +415,7 @@ def handle_message(message, send):
         story = CATALOG[quest['story']]
         progress = math.floor(100 * fact / quest['target'])
         inline(f"🦉 «{story['title']}»\n{story['intro']}\n\n"
-               f"Твоя цель до конца недели: {quest['target']:g} мышей.\n"
+               f"Твоя цель до конца недели: {mouse_count(quest['target'])}.\n"
                f"Прогресс: {fact:g} из {quest['target']:g} ({progress}%).",
                [button('Отменить квест', pq='cancel_offer', week=week['start'], attempt=used)]
                if used < MAX_CANCELLATIONS else [])
