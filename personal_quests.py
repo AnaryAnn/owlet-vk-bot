@@ -447,7 +447,7 @@ def handle_message(message, send):
                f"Твоя цель до конца недели: {mouse_count(quest['target'])}.\n"
                f"Прогресс: {fact:g} из {quest['target']:g} ({progress}%).",
                [button('Сменить сложность', pq='change_menu', week=week['start'], attempt=used)]
-               if used < MAX_CANCELLATIONS else [])
+               if quest['status'] == 'active' and used < MAX_DIFFICULTY_CHANGES else [])
     except ValueError as exc:
         send(peer, f'🦉 {exc}', keyboard=menu())
     except (Busy, Uncertain):
