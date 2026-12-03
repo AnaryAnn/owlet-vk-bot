@@ -5,6 +5,7 @@ import math
 import random
 import re
 import time
+import uuid
 from collections import Counter
 from datetime import date, timedelta
 from pathlib import Path
@@ -19,7 +20,7 @@ from sheets_api import _session, current_week, read_stats_history
 from website_store import ARTIFACTS_ID, Busy, Sheets, Uncertain, append, stamp, update
 
 TAB = '_PersonalQuests'
-MAX_CANCELLATIONS = 2
+MAX_DIFFICULTY_CHANGES = 2
 REWARD_COUNT = 3
 # Finalizing a quest and marking its notification can use six Sheets writes.
 # Leave write quota for incoming reports while closing a full week's quests.
@@ -85,10 +86,9 @@ def calculate(snapshot, name, hemstitch_week=None):
     return math.ceil((mean(facts) + median(facts)) / 2), fact
 
 
-def cancellations(quest):
-    if quest is None:
-        return 0
-    return quest.get('cancellations', int(quest['status'] == 'cancelled'))
+def difficulty_target(quest, level):
+    base = quest['target'] - LEVELS[quest['level']][1]
+    return base + LEVELS[level][1]
 
 
 def rows(api):
@@ -117,26 +117,27 @@ def save_choice(peer, week, payload, name, reference_fact, fact):
             records = rows(api)
             found = next(((index, q) for index, ident, q in records if ident == key), None)
             existing = found[1] if found else None
-            used = cancellations(existing)
-            attempt = payload.get('attempt', 0)
-            if (payload['pq'] == 'cancel' and existing and existing['status'] == 'cancelled'
-                    and attempt == used - 1):
-                return existing
-            if attempt != used:
-                raise ValueError('Эта кнопка устарела. Открой «Квест» заново.')
-            if payload['pq'] == 'cancel':
-                if not found:
+            if payload['pq'] == 'change':
+                if not existing or existing['status'] != 'active':
                     raise ValueError('Активного квеста нет.')
-                index, quest = found
-                if quest['status'] == 'active':
-                    if used >= MAX_CANCELLATIONS:
-                        raise ValueError('Две отмены на этой неделе уже использованы.')
-                    quest['cancellations'] = used + 1
-                    quest['status'] = 'cancelled'
-                    quest['finished_at'] = stamp()
-                    tab = api.tabs(ARTIFACTS_ID)[TAB]['sheetId']
-                    api.batch(ARTIFACTS_ID, [update(tab, index, 1, [encoded(quest)])])
-                return quest
+                used = existing.get('difficulty_changes', 0)
+                attempt = payload.get('attempt')
+                level = payload.get('level')
+                if (attempt == used - 1 and existing.get('last_difficulty_change')
+                        == payload.get('change_id') and level == existing['level']):
+                    return existing
+                if attempt != used or used >= MAX_DIFFICULTY_CHANGES:
+                    raise ValueError('Кнопка устарела или использованы обе смены сложности.')
+                if level not in LEVELS or level == existing['level']:
+                    raise ValueError('Выбери другую сложность.')
+                target = difficulty_target(existing, level)
+                if payload.get('target') != target:
+                    raise ValueError('Цель изменилась. Открой «Квест» заново.')
+                existing.update(level=level, target=target, difficulty_changes=used + 1,
+                                last_difficulty_change=payload['change_id'])
+                tab = api.tabs(ARTIFACTS_ID)[TAB]['sheetId']
+                api.batch(ARTIFACTS_ID, [update(tab, found[0], 1, [encoded(existing)])])
+                return existing
             if existing and existing['status'] != 'cancelled':
                 return existing
             level = payload.get('level')
@@ -150,7 +151,7 @@ def save_choice(peer, week, payload, name, reference_fact, fact):
             quest = dict(peer=peer, name=name, week=week['start'], end=week['end'],
                          level=level, story=choose_story(level, recent), reference_fact=reference_fact,
                          accepted_fact=fact, target=target, status='active', accepted_at=stamp(),
-                         cancellations=used, hemstitch_week=payload.get('hemstitch_week'))
+                         difficulty_changes=0, hemstitch_week=payload.get('hemstitch_week'))
             tab = api.ensure_tab(ARTIFACTS_ID, TAB, ['quest_key', 'quest_json'])
             write = update(tab, found[0], 1, [encoded(quest)]) if found else append(tab, [key, encoded(quest)])
             api.batch(ARTIFACTS_ID, [write])
@@ -324,7 +325,7 @@ def handle_message(message, send):
         payload = {}
     action = payload.get('pq')
     text = ' '.join(str(message.get('text') or '').casefold().split())
-    if text != 'квест' and action not in ('offer', 'accept', 'cancel_offer', 'cancel', 'hemstitch', 'hemstitch_apply'):
+    if text != 'квест' and action not in ('offer', 'accept', 'cancel_offer', 'cancel', 'hemstitch', 'hemstitch_apply', 'change_menu', 'change_offer', 'change'):
         return False
 
     def inline(text, buttons):
@@ -338,26 +339,54 @@ def handle_message(message, send):
         key = f"{peer}:{week['start']}"
         with _session() as session:
             quest = next((q for _, ident, q in rows(Sheets(session)) if ident == key), None)
-        used = cancellations(quest)
+        if action in ('cancel_offer', 'cancel'):
+            raise ValueError('Теперь можно сменить сложность. Открой «Квест» заново.')
         if quest and quest['status'] == 'cancelled':
             quest = None
-        if action in ('offer', 'accept', 'cancel_offer', 'cancel', 'hemstitch', 'hemstitch_apply') and payload.get('attempt', 0) != used:
-            raise ValueError('Эта кнопка устарела. Открой «Квест» заново.')
-        if quest and action == 'cancel_offer':
-            if used >= MAX_CANCELLATIONS:
-                raise ValueError('Две отмены на этой неделе уже использованы.')
-            inline(f'Отменить квест и выбрать новый? Осталось отмен: {MAX_CANCELLATIONS - used}.',
-                   [button('Да, отменить квест', pq='cancel', week=week['start'], attempt=used)])
-            return True
-
+        change_actions = ('change_menu', 'change_offer', 'change')
+        if action in change_actions and (not quest or quest['status'] != 'active'):
+            raise ValueError('Активного квеста нет.')
+        used = quest.get('difficulty_changes', 0) if quest else 0
         if quest:
-            if action == 'cancel':
-                save_choice_with_retry(peer, week, payload, quest['name'], None, 0, send)
-                send(peer, '🦉 Квест отменён. Нажми «Квест», чтобы выбрать новый.', keyboard=menu())
-                return True
             snapshot = read_stats_history()
             current_data = next((w for w in snapshot['weeks'] if w['weekStart'] == week['start']), {})
             fact = fact_for(current_data, quest['name']) or 0
+            if action in ('change_menu', 'change_offer'):
+                if payload.get('attempt') != used or used >= MAX_DIFFICULTY_CHANGES:
+                    raise ValueError('Кнопка устарела или использованы обе смены сложности.')
+                choices = []
+                for level, (label, _, rarity) in LEVELS.items():
+                    if level != quest['level']:
+                        target = difficulty_target(quest, level)
+                        choices.append((level, label, target, rarity))
+                if action == 'change_menu':
+                    details = '\n'.join(f'{label} · {mouse_count(target)} · {REWARD_COUNT} карточки, {rarity}'
+                                        for _, label, target, rarity in choices)
+                    inline(f'Осталось смен сложности: {MAX_DIFFICULTY_CHANGES - used}.\n\n{details}',
+                           [button(label, pq='change_offer', week=week['start'], attempt=used, level=level)
+                            for level, label, _, _ in choices])
+                    return True
+                choice = next((c for c in choices if c[0] == payload.get('level')), None)
+                if choice is None:
+                    raise ValueError('Выбери другую сложность.')
+                level, label, target, rarity = choice
+                warning = ('\n\n⚠️ Твой текущий факт уже достигает новой цели. '
+                           'За смену спишется одна попытка.' if fact >= target and target < quest['target'] else '')
+                inline(f'{label} квест · {mouse_count(target)}.\n'
+                       f'Награда за успех: {REWARD_COUNT} карточки · {rarity}.{warning}',
+                       [button('Подтвердить смену', pq='change', week=week['start'], attempt=used,
+                               level=level, target=target, change_id=uuid.uuid4().hex, warned=bool(warning)),
+                        button('Квест')])
+                return True
+            if action == 'change':
+                if not payload.get('change_id'):
+                    raise ValueError('Открой «Квест» заново.')
+                if (payload.get('attempt') == used and payload.get('target', float('inf')) <= fact
+                        and payload['target'] < quest['target'] and not payload.get('warned')):
+                    inline('⚠️ Твой текущий факт уже достигает новой цели. За смену спишется одна попытка.',
+                           [button('Подтвердить смену', **dict(payload, warned=True)), button('Квест')])
+                    return True
+                quest = save_choice_with_retry(peer, week, payload, quest['name'], None, fact, send)
         else:
             participants = stats_get({'action': 'participants'})['participants']
             people = [p['name'] for p in participants if str(p['vkId']) == str(peer)
@@ -367,8 +396,6 @@ def handle_message(message, send):
             snapshot = read_stats_history()
             if snapshot['currentWeek']['start'] != week['start']:
                 raise ValueError('Игровая неделя сменилась. Открой «Квест» заново.')
-            if action == 'cancel':
-                raise ValueError('Активного квеста нет.')
             adjusted_week = payload.get('hemstitch_week') if action in ('offer', 'accept') else None
             if action == 'hemstitch_apply':
                 history = fact_history(snapshot, people[0])
@@ -412,12 +439,14 @@ def handle_message(message, send):
                        buttons)
                 return True
 
+        used = quest.get('difficulty_changes', 0)
+        changed_note = '🦉 Сложность изменена.\n\n' if action == 'change' else ''
         story = CATALOG[quest['story']]
         progress = math.floor(100 * fact / quest['target'])
-        inline(f"🦉 «{story['title']}»\n{story['intro']}\n\n"
+        inline(f"{changed_note}🦉 «{story['title']}»\n{story['intro']}\n\n"
                f"Твоя цель до конца недели: {mouse_count(quest['target'])}.\n"
                f"Прогресс: {fact:g} из {quest['target']:g} ({progress}%).",
-               [button('Отменить квест', pq='cancel_offer', week=week['start'], attempt=used)]
+               [button('Сменить сложность', pq='change_menu', week=week['start'], attempt=used)]
                if used < MAX_CANCELLATIONS else [])
     except ValueError as exc:
         send(peer, f'🦉 {exc}', keyboard=menu())
