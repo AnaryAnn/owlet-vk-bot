@@ -5,6 +5,7 @@ from math import ceil
 import json
 import logging
 import time
+from urllib.parse import urlsplit
 
 import requests
 from PIL import Image, ImageDraw, ImageFont
@@ -75,7 +76,7 @@ def upload_chart(peer_id, token, chart):
 
     output = BytesIO()
     with Image.open(BytesIO(chart)) as image:
-        image.convert('RGB').save(output, 'JPEG')
+        image.convert('RGB').save(output, 'JPEG', quality=92, optimize=True)
 
     for attempt in range(3):
         stage = 'get_upload_server'
@@ -83,8 +84,11 @@ def upload_chart(peer_id, token, chart):
             server_info = vk('photos.getMessagesUploadServer', peer_id=peer_id)
             if not isinstance(server_info, dict) or not server_info.get('upload_url'):
                 raise ValueError('Missing VK upload URL')
+            url = server_info['upload_url']
+            if not isinstance(url, str) or urlsplit(url).scheme != 'https':
+                raise ValueError('VK upload URL must use HTTPS')
             stage = 'upload'
-            uploaded = post(server_info['upload_url'],
+            uploaded = post(url,
                             files={'photo': ('statistics.jpg', output.getvalue(), 'image/jpeg')})
             server, photo, upload_hash = (uploaded.get(key) for key in ('server', 'photo', 'hash'))
             if isinstance(photo, (list, dict)):
