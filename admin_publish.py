@@ -463,9 +463,9 @@ def reminder_messages(groups, texts):
     messages = []
     for group, body, title in zip(groups, texts, REMINDER_GROUPS):
         ordered = sorted(group.items(), key=lambda item: (item[1].casefold(), item[0]))
-        for offset in range(0, len(ordered), 20):
-            tags = [f'@id{vk_id}' for vk_id, _ in ordered[offset:offset + 20]]
-            messages.append(f'{title}\n{body}\n\n' + ', '.join(tags))
+        if ordered:
+            tags = ', '.join(f'@id{vk_id}' for vk_id, _ in ordered)
+            messages.append(f'{title}\n{body}\n\n{tags}')
     return messages
 
 
