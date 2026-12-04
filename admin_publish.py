@@ -471,13 +471,40 @@ def reminder_messages(groups, texts):
     return messages
 
 
+REMINDER_BUTTONS = {
+    'Без отчёта': 'Без отчёта',
+    'Факт 0': 'Факт 0',
+    'Обе группы': 'Обе группы',
+    'Отправить': 'Отправить пинок',
+    'Отмена': 'Отменить пинок',
+}
+
+
+def reminder_button(label, nonce, color='secondary'):
+    return {'action': {'type': 'text', 'label': label, 'payload': json.dumps(
+        {'kind': 'debtor_reminder', 'nonce': nonce})}, 'color': color}
+
+
+def reminder_button_command(message, text):
+    payload = message.get('payload')
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return text
+    if isinstance(payload, dict) and payload.get('kind') == 'debtor_reminder' and text in REMINDER_BUTTONS:
+        nonce = payload.get('nonce')
+        if isinstance(nonce, str) and re.fullmatch(r'[a-f0-9]{12}', nonce):
+            return f'{REMINDER_BUTTONS[text]} {nonce}'
+    return text
+
+
 def reminder_preview(reply, state):
     nonce = state['nonce']
     groups = state['groups']
     for index, chunk in enumerate(reminder_messages(groups, state['texts'])):
         reply(chunk, f'{nonce}:preview:{index}')
-    buttons = [{'action': {'type': 'text', 'label': label + ' ' + nonce}, 'color': color}
-               for label, color in [('Отправить пинок', 'positive'), ('Отменить пинок', 'negative')]]
+    buttons = [reminder_button('Отправить', nonce, 'positive'), reminder_button('Отмена', nonce, 'negative')]
     labels = ('Правка без данных', 'Правка ноль')
     counts = ', '.join(f'{title}: {len(groups[i])}' for i, title in enumerate(REMINDER_GROUPS)
                        if i in state.get('selected', (0, 1)))
@@ -488,6 +515,7 @@ def reminder_preview(reply, state):
 
 def handle_reminder(message, send, token):
     raw = str(message.get('text') or '').strip()
+    raw = reminder_button_command(message, raw)
     if normalized(raw) != REMINDER_COMMAND and not REMINDER_ACTION.fullmatch(raw) and not REMINDER_SELECT.fullmatch(raw):
         return False
     peer = int(message.get('peer_id') or 0)
@@ -513,6 +541,7 @@ def handle_reminder(message, send, token):
             return True
         cid = actual['conversation_message_id']
         text = str(actual.get('text') or '').strip()
+        text = reminder_button_command(actual, text)
         match = REMINDER_ACTION.fullmatch(text)
         selection = REMINDER_SELECT.fullmatch(text)
         if normalized(text) != REMINDER_COMMAND and not match and not selection:
@@ -528,7 +557,7 @@ def handle_reminder(message, send, token):
             elif not match and not selection:
                 nonce = uuid.uuid4().hex[:12]
                 tx.save(dict(phase='select', last_cid=cid, nonce=nonce, expires=time.time() + TTL))
-                buttons = [[{'action': {'type': 'text', 'label': f'{label} {nonce}'}, 'color': 'secondary'}]
+                buttons = [[reminder_button(label, nonce)]
                            for label in (*REMINDER_GROUPS, 'Обе группы')]
                 reply('Кому напомнить об отчёте?', f'{nonce}:select',
                       keyboard={'inline': True, 'buttons': buttons})
