@@ -459,13 +459,12 @@ def reminder_groups(stats, members):
     return groups
 
 
-def reminder_messages(groups, texts, mentions):
+def reminder_messages(groups, texts):
     messages = []
     for group, body, title in zip(groups, texts, REMINDER_GROUPS):
         ordered = sorted(group.items(), key=lambda item: (item[1].casefold(), item[0]))
         for offset in range(0, len(ordered), 20):
-            tags = [f'@id{vk_id}' if mentions else name
-                    for vk_id, name in ordered[offset:offset + 20]]
+            tags = [f'@id{vk_id}' for vk_id, _ in ordered[offset:offset + 20]]
             messages.append(f'{title}\n{body}\n\n' + ', '.join(tags))
     return messages
 
@@ -473,7 +472,7 @@ def reminder_messages(groups, texts, mentions):
 def reminder_preview(reply, state):
     nonce = state['nonce']
     groups = state['groups']
-    for index, chunk in enumerate(reminder_messages(groups, state['texts'], mentions=False)):
+    for index, chunk in enumerate(reminder_messages(groups, state['texts'])):
         reply(chunk, f'{nonce}:preview:{index}')
     buttons = [{'action': {'type': 'text', 'label': label + ' ' + nonce}, 'color': color}
                for label, color in [('Отправить пинок', 'positive'), ('Отменить пинок', 'negative')]]
@@ -568,7 +567,7 @@ def handle_reminder(message, send, token):
                     tx.save({'phase': 'closed', 'last_cid': cid})
                     reply('В согласованном списке больше никого нет. Сообщение не отправлено.', cid)
                     return True
-                state.update(phase='sending', messages=reminder_messages(groups, state['texts'], mentions=True))
+                state.update(phase='sending', messages=reminder_messages(groups, state['texts']))
                 tx.save(state)
             for index, body in enumerate(state['messages']):
                 send(TARGET, body, random_id=f'reminder-post:{peer}:{state["nonce"]}:{index}')
