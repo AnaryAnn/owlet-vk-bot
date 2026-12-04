@@ -488,7 +488,7 @@ def handle_reminder(message, send, token):
     if normalized(raw) != REMINDER_COMMAND and not REMINDER_ACTION.fullmatch(raw):
         return False
     peer = int(message.get('peer_id') or 0)
-    if peer <= 0 or int(message.get('from_id') or 0) != peer:
+    if not 0 < peer < 2000000000:
         return True
 
     def reply(body, key, **options):
