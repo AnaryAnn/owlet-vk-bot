@@ -1731,7 +1731,9 @@ def process_vk_event(data):
             if str(user_id) == str(peer_id) and ' '.join(text.casefold().split()) == 'моя коллекция':
                 send_personal_collection(int(peer_id), event_id)
             elif str(user_id) == str(peer_id):
-                if ' '.join(text.casefold().split()) == 'мой прогресс':
+                if admin_publish.handle_reminder(msg, vk_send, VK_TOKEN):
+                    trace.step('reminder_done')
+                elif ' '.join(text.casefold().split()) == 'мой прогресс':
                     send_private_progress(int(peer_id), event_id)
                 elif (not card_exchange.send_welcome(msg, event_id, vk_send)
                         and not card_gifts.handle_message(msg, event_id, vk_send, VK_TOKEN)
