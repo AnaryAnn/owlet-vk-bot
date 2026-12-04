@@ -59,8 +59,9 @@ def resolve_owner():
 
 
 class GoogleDraftStore:
-    def __init__(self, owner):
+    def __init__(self, owner, tab=TAB):
         self.owner = owner
+        self.tab = tab
 
     @contextmanager
     def locked(self):
@@ -81,8 +82,8 @@ class GoogleDraftStore:
                         raise Busy('Черновик занят, повтори действие через несколько секунд') from exc
                 raise
             try:
-                sid = api.ensure_tab(book, TAB, ['owner_vk_id', 'state_json'])
-                rows = api.values(book, [f"'{TAB}'!A2:B"])[0]
+                sid = api.ensure_tab(book, self.tab, ['owner_vk_id', 'state_json'])
+                rows = api.values(book, [f"'{self.tab}'!A2:B"])[0]
                 found = [(i+1, r) for i, r in enumerate(rows) if r and str(r[0]) == str(self.owner)]
                 if len(found) > 1:
                     raise ValueError('Повторные состояния организатора')
@@ -322,6 +323,8 @@ def verified_message(message, token, owner, max_age=TTL):
 
 
 def handle_message(message, send, token):
+    if handle_reminder(message, send, token):
+        return True
     owner = resolve_owner()
     if int(message.get('peer_id') or 0) != owner:
         return False
@@ -426,3 +429,153 @@ def recover_command(owner, send, token):
     if actual:
         handled = Publisher(owner, GoogleDraftStore(owner), send).message(actual)
         logging.warning('ADMIN_PUBLISH_RECOVERY handled=%s mid=%s', handled, incoming.get('id'))
+
+
+REMINDER_COMMAND = 'пни должников'
+REMINDER_ACTION = re.compile(r'^(отправить пинок|отменить пинок|правка (?:без данных|ноль)) ([a-f0-9]{12})(?:\s+([\s\S]+))?$', re.I)
+REMINDER_GROUPS = ('Без данных', 'Факт 0')
+REMINDER_TEXTS = (
+    'Сычики, отчёта за эту неделю всё ещё нет. Не откладывайте: внесите план и факт. 🦉',
+    'Сычики, в отчёте всё ещё 0 мышей. Пора за иголку! Если мыши уже вышиты, обновите факт. 🐭',
+)
+
+
+def reminder_groups(stats, members):
+    records = {row['name']: row for row in stats['currentRecords']}
+    active = {str(p['vkId']): p['name'] for p in stats['participants']
+              if p['status'] != 'выбыл' and str(p['vkId']).isdigit()}
+    departed = {str(p['vkId']) for p in stats['participants'] if p['status'] == 'выбыл'}
+    groups = [{}, {}]
+    for member in members:
+        vk_id = str(member['vkId'])
+        if not re.fullmatch(r'[1-9]\d{0,19}', vk_id) or vk_id in departed:
+            continue
+        name = active.get(vk_id) or member['name']
+        row = records.get(name)
+        if row and row.get('factEntered') and row['fact'] != 0:
+            continue
+        group = int(bool(row and row.get('factEntered')))
+        groups[group][vk_id] = re.sub(r'[\[\]|\r\n]', ' ', name)[:100]
+    return groups
+
+
+def reminder_messages(groups, texts, mentions):
+    messages = []
+    for group, body, title in zip(groups, texts, REMINDER_GROUPS):
+        ordered = sorted(group.items(), key=lambda item: (item[1].casefold(), item[0]))
+        for offset in range(0, len(ordered), 20):
+            tags = [f'[id{vk_id}|{name}]' if mentions else name
+                    for vk_id, name in ordered[offset:offset + 20]]
+            messages.append(f'{title}\n{body}\n\n' + ', '.join(tags))
+    return messages
+
+
+def reminder_preview(reply, state):
+    nonce = state['nonce']
+    groups = state['groups']
+    for index, chunk in enumerate(reminder_messages(groups, state['texts'], mentions=False)):
+        reply(chunk, f'{nonce}:preview:{index}')
+    buttons = [{'action': {'type': 'text', 'label': label + ' ' + nonce}, 'color': color}
+               for label, color in [('Отправить пинок', 'positive'), ('Отменить пинок', 'negative')]]
+    reply(f'Без данных: {len(groups[0])}. Факт 0: {len(groups[1])}.\n\n'
+          f'Для правки напиши «Правка без данных {nonce} новый текст» '
+          f'или «Правка ноль {nonce} новый текст». Черновик действует 10 минут.',
+          nonce + ':controls', keyboard={'inline': True, 'buttons': [buttons]})
+
+
+def handle_reminder(message, send, token):
+    raw = str(message.get('text') or '').strip()
+    if normalized(raw) != REMINDER_COMMAND and not REMINDER_ACTION.fullmatch(raw):
+        return False
+    peer = int(message.get('peer_id') or 0)
+    if peer <= 0 or int(message.get('from_id') or 0) != peer:
+        return True
+
+    def reply(body, key, **options):
+        send(peer, body, random_id=f'reminder:{peer}:{key}', **options)
+
+    try:
+        from native_storage import stats_get
+        from app import vk_get_chat_members
+
+        if peer != resolve_owner():
+            participants = stats_get({'action': 'participants'})['participants']
+            matches = [p for p in participants
+                       if sorted(normalized(p['name']).split()) == ['иликаева', 'ксения']
+                       and p['status'] != 'выбыл']
+            if len(matches) != 1 or str(matches[0]['vkId']) != str(peer):
+                return True
+        actual = verified_message(message, token, peer)
+        if not actual:
+            return True
+        cid = actual['conversation_message_id']
+        text = str(actual.get('text') or '').strip()
+        match = REMINDER_ACTION.fullmatch(text)
+        if normalized(text) != REMINDER_COMMAND and not match:
+            return True
+        with GoogleDraftStore(peer, '_DebtorReminders').locked() as tx:
+            state = dict(tx.state)
+            if cid <= state.get('last_cid', 0):
+                return True
+            if state.get('phase') == 'sending':
+                if not match or match[1].lower() != 'отправить пинок' or match[2].lower() != state['nonce']:
+                    reply('Отправка уже началась. Проверь её кнопкой под предыдущим черновиком.', cid)
+                    return True
+            elif not match:
+                stats = stats_get()
+                groups = reminder_groups(stats, vk_get_chat_members(TARGET))
+                if not any(groups):
+                    tx.save({'phase': 'closed', 'last_cid': cid})
+                    reply('Все сычики уже внесли положительный факт.', cid)
+                    return True
+                state = dict(phase='preview', last_cid=cid, nonce=uuid.uuid4().hex[:12],
+                             week=stats['currentWeek']['start'], groups=groups,
+                             texts=list(REMINDER_TEXTS), expires=time.time() + TTL)
+                tx.save(state)
+                reminder_preview(reply, state)
+                return True
+            elif (state.get('phase') != 'preview' or match[2].lower() != state.get('nonce')
+                    or time.time() > state['expires']):
+                reply('Этот черновик закрыт или устарел. Напиши «Пни должников» заново.', cid)
+                return True
+
+            action = match[1].lower()
+            if action == 'отменить пинок':
+                tx.save({'phase': 'closed', 'last_cid': cid})
+                reply('Напоминание отменено.', cid)
+                return True
+            if action.startswith('правка'):
+                body = (match[3] or '').strip()
+                if not body or len(body) > 500 or re.search(r'[@\[\]]', body):
+                    reply('Пришли текст до 500 символов без упоминаний. Имена бот добавит сам.', cid)
+                    return True
+                state['texts'][int(action == 'правка ноль')] = body
+                state.update(nonce=uuid.uuid4().hex[:12], last_cid=cid)
+                tx.save(state)
+                reminder_preview(reply, state)
+                return True
+
+            if state['phase'] == 'preview':
+                stats = stats_get()
+                if stats['currentWeek']['start'] != state['week']:
+                    tx.save({'phase': 'closed', 'last_cid': cid})
+                    reply('Неделя сменилась. Напиши «Пни должников» заново.', cid)
+                    return True
+                fresh = reminder_groups(stats, vk_get_chat_members(TARGET))
+                groups = [{vk_id: name for vk_id, name in approved.items() if vk_id in current}
+                          for approved, current in zip(state['groups'], fresh)]
+                if not any(groups):
+                    tx.save({'phase': 'closed', 'last_cid': cid})
+                    reply('В согласованном списке больше никого нет. Сообщение не отправлено.', cid)
+                    return True
+                state.update(phase='sending', messages=reminder_messages(groups, state['texts'], mentions=True))
+                tx.save(state)
+            for index, body in enumerate(state['messages']):
+                send(TARGET, body, random_id=f'reminder-post:{peer}:{state["nonce"]}:{index}')
+            tx.save({'phase': 'closed', 'last_cid': cid})
+            reply('🦉 Напоминание отправлено в «Сычиную охоту».', cid)
+    except Exception:
+        logging.exception('DEBTOR_REMINDER_OPERATION_FAILED')
+        reply('Действие не подтверждено. Повтори команду или нажми ту же кнопку чуть позже.',
+              f'error:{message.get("id")}')
+    return True
