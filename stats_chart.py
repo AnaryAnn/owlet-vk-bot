@@ -5,7 +5,6 @@ from math import ceil
 import json
 import logging
 import time
-from urllib.parse import urlsplit
 
 import requests
 from PIL import Image, ImageDraw, ImageFont
@@ -51,53 +50,66 @@ def render_distribution(records):
 
 
 def upload_chart(peer_id, token, chart):
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 45
 
-    def post(stage, url, **kwargs):
-        for attempt in range(2):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise requests.Timeout(f'Stats chart deadline before {stage}')
-            try:
-                response = requests.post(url, timeout=(min(3, remaining), min(30, remaining)), **kwargs)
-                response.raise_for_status()
-                payload = response.json()
-                error = payload.get('error')
-                if isinstance(error, dict):
-                    code = error.get('error_code')
-                    logging.warning('STATS_CHART_UPLOAD_VK_ERROR stage=%s attempt=%s code=%s',
-                                    stage, attempt + 1, code)
-                    if code in (1, 6, 9, 10, 29) and attempt == 0:
-                        time.sleep(min(1, max(0, deadline - time.monotonic())))
-                        continue
-                    raise RuntimeError(f'VK {stage} error {code}')
-                return payload
-            except (requests.Timeout, requests.ConnectionError) as exc:
-                logging.warning('STATS_CHART_UPLOAD_NETWORK stage=%s attempt=%s type=%s',
-                                stage, attempt + 1, type(exc).__name__)
-                if attempt == 1:
-                    raise
+    def post(url, **kwargs):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise requests.Timeout('Stats chart upload deadline')
+        response = requests.post(url, timeout=(min(3, remaining), min(10, remaining)), **kwargs)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError('Unexpected VK response')
+        error = payload.get('error')
+        if isinstance(error, dict):
+            code = error.get('error_code')
+            if code in (1, 6, 9, 10, 29):
+                raise ValueError(f'Temporary VK API error {code}')
+            raise RuntimeError(f'VK API error {code}')
+        return payload
 
     def vk(method, **params):
-        payload = post(method, f'https://api.vk.com/method/{method}',
-                       data=dict(params, access_token=token, v='5.199'))
-        return payload['response']
+        return post('https://api.vk.com/method/' + method,
+                    data={'access_token': token, 'v': '5.199', **params}).get('response')
 
-    url = vk('photos.getMessagesUploadServer', peer_id=peer_id)['upload_url']
-    if urlsplit(url).scheme != 'https':
-        raise ValueError('VK upload URL must use HTTPS')
-    jpeg = BytesIO()
+    output = BytesIO()
     with Image.open(BytesIO(chart)) as image:
-        image.convert('RGB').save(jpeg, 'JPEG', quality=92, optimize=True)
-    uploaded = post('photo_upload', url, files={'photo': ('statistics.jpg', jpeg.getvalue(), 'image/jpeg')})
-    server, photo, upload_hash = (uploaded.get(key) for key in ('server', 'photo', 'hash'))
-    if isinstance(photo, (list, dict)):
-        photo = json.dumps(photo, separators=(',', ':'))
-    if not server or not upload_hash or not isinstance(photo, str) or photo.strip() in ('', '[]', '{}', 'null'):
-        raise ValueError('VK upload did not return a photo to save')
-    saved = vk('photos.saveMessagesPhoto', server=server, photo=photo, hash=upload_hash)[0]
-    access_key = saved.get('access_key')
-    return f"photo{saved['owner_id']}_{saved['id']}" + (f'_{access_key}' if access_key else '')
+        image.convert('RGB').save(output, 'JPEG')
+
+    for attempt in range(3):
+        stage = 'get_upload_server'
+        try:
+            server_info = vk('photos.getMessagesUploadServer', peer_id=peer_id)
+            if not isinstance(server_info, dict) or not server_info.get('upload_url'):
+                raise ValueError('Missing VK upload URL')
+            stage = 'upload'
+            uploaded = post(server_info['upload_url'],
+                            files={'photo': ('statistics.jpg', output.getvalue(), 'image/jpeg')})
+            server, photo, upload_hash = (uploaded.get(key) for key in ('server', 'photo', 'hash'))
+            if isinstance(photo, (list, dict)):
+                photo = json.dumps(photo, separators=(',', ':'))
+            if not server or not upload_hash or not isinstance(photo, str) or photo.strip() in ('', '[]', '{}', 'null'):
+                raise ValueError('VK upload did not return a photo to save')
+            stage = 'save'
+            saved = vk('photos.saveMessagesPhoto', server=server, photo=photo, hash=upload_hash)
+            if not isinstance(saved, list) or not saved or not isinstance(saved[0], dict):
+                raise ValueError('VK returned no saved photo')
+            photo = saved[0]
+            if not photo.get('owner_id') or not photo.get('id'):
+                raise ValueError('VK returned an incomplete photo identifier')
+            access_key = photo.get('access_key')
+            return f"photo{photo['owner_id']}_{photo['id']}" + (f'_{access_key}' if access_key else '')
+        except (ValueError, RuntimeError, requests.RequestException) as exc:
+            status = exc.response.status_code if isinstance(exc, requests.HTTPError) and exc.response is not None else None
+            logging.warning('STATS_CHART_UPLOAD_FAILED stage=%s attempt=%s type=%s status=%s',
+                            stage, attempt + 1, type(exc).__name__, status)
+            retryable = isinstance(exc, (ValueError, requests.Timeout, requests.ConnectionError))
+            retryable = retryable or status in (408, 429, 500, 502, 503, 504)
+            remaining = deadline - time.monotonic()
+            if not retryable or attempt == 2 or remaining <= 1:
+                raise
+            time.sleep(1)
 
 
 def render_personal_progress(data):
