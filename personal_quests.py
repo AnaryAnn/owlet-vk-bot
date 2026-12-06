@@ -7,7 +7,7 @@ import re
 import time
 import uuid
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 from statistics import mean, median
 
@@ -16,7 +16,7 @@ import requests
 from card_exchange import button, menu, rarity_key
 from native_storage import stats_get
 from native_treasury import PREFIX, count, valid_id
-from sheets_api import _session, current_week, read_stats_history
+from sheets_api import _session, current_week, read_stats_history, recent_period_weights
 from website_store import ARTIFACTS_ID, Busy, Sheets, Uncertain, append, stamp, update
 
 TAB = '_PersonalQuests'
@@ -65,9 +65,9 @@ def fact_for(week, name):
 
 def fact_history(snapshot, name):
     current = date.fromisoformat(snapshot['currentWeek']['start'])
-    cutoff = (current - timedelta(weeks=6)).isoformat()
+    weights = recent_period_weights(current)
     return {week['weekStart']: report['fact'] for week in snapshot['weeks']
-            if cutoff <= week['weekStart'] < current.isoformat()
+            if week['weekStart'] in weights
             if (report := report_for(week, name)) is not None}
 
 
@@ -80,9 +80,11 @@ def calculate(snapshot, name, hemstitch_week=None):
         history[hemstitch_week] -= HEMSTITCH_MICE
     current_record = next((w for w in snapshot['weeks'] if w['weekStart'] == current), {})
     fact = fact_for(current_record, name) or 0
-    if len(history) < 2:
+    weights = recent_period_weights(date.fromisoformat(current))
+    facts = [total / size for start, total in history.items()
+             for slots, size in (weights[start],) for _ in range(slots)]
+    if len(facts) < 2:
         return None, fact
-    facts = history.values()
     return math.ceil((mean(facts) + median(facts)) / 2), fact
 
 

@@ -9,7 +9,7 @@ import time
 import logging
 import netrc  # Load stdlib before Google auth starts background refresh threads.
 import requests
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from google.auth.transport.requests import AuthorizedSession, Request
@@ -175,13 +175,35 @@ def _number(value):
     return int(n) if n.is_integer() else n
 
 
-def current_week():
-    today = datetime.now(ZoneInfo(TIMEZONE)).date()
-    start = today - timedelta(days=(today.weekday() - 1) % 7)
-    end = start + timedelta(days=6)
+HOLIDAY_START = date(2026, 12, 29)
+HOLIDAY_END = date(2027, 1, 11)
+
+
+def period_for(day):
+    if HOLIDAY_START <= day <= HOLIDAY_END:
+        start, end = HOLIDAY_START, HOLIDAY_END
+    else:
+        start = day - timedelta(days=(day.weekday() - 1) % 7)
+        end = start + timedelta(days=6)
     return {"start": start.isoformat(), "end": end.isoformat(),
             "startDisplay": start.strftime("%d.%m.%Y"), "endDisplay": end.strftime("%d.%m.%Y"),
             "sheetName": f'{start:%d.%m}-{end:%d.%m.%y}'}
+
+
+def current_week():
+    return period_for(datetime.now(ZoneInfo(TIMEZONE)).date())
+
+
+def recent_period_weights(start):
+    """Map report periods to (weekly slots in the window, slots in the period)."""
+    weights = {}
+    for offset in range(1, 7):
+        period = period_for(start - timedelta(weeks=offset))
+        key = period['start']
+        size = 2 if key == HOLIDAY_START.isoformat() else 1
+        used, _ = weights.get(key, (0, size))
+        weights[key] = (used + 1, size)
+    return weights
 
 
 def _quote(name):
@@ -237,7 +259,8 @@ def _history_week(title):
         start = datetime.strptime(start_text + f'.{end.year}', '%d.%m.%Y').date()
         if start > end:
             start = start.replace(year=end.year - 1)
-        if (end - start).days != 6 or start.weekday() != 1:
+        period = period_for(start)
+        if period['start'] != start.isoformat() or period['end'] != end.isoformat():
             return None
         return dict(sheetName=title, weekStart=start.isoformat(), weekEnd=end.isoformat())
     except ValueError:
