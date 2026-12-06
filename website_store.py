@@ -15,12 +15,12 @@ import threading
 import uuid
 from urllib.parse import quote
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
 import requests
 from report_comments import append_overplan_comment
-from sheets_api import bounds, _session, _quote, _number, current_week, SHEET_ID, TIMEZONE, read_response
+from sheets_api import bounds, _session, _quote, _number, current_week, period_for, recent_period_weights, SHEET_ID, TIMEZONE, read_response
 
 ARTIFACTS_ID = os.environ.get('ARTIFACTS_SPREADSHEET_ID',
     '1xpcRGO2i2nw6TAik3NskITxwAM6e7831LaSigDR3sRk')
@@ -521,23 +521,20 @@ def weekly_artifact_bonus_names(week):
         with _session() as session:
             reader = Sheets(session)
             tabs = reader.tabs(SHEET_ID)
-            titles = []
-            for offset in range(1, 7):
-                first = start - timedelta(weeks=offset)
-                last = first + timedelta(days=6)
-                title = f'{first:%d.%m}-{last:%d.%m.%y}'
-                if title in tabs:
-                    titles.append(title)
+            weights = recent_period_weights(start)
+            completed = [(period_for(date.fromisoformat(key))['sheetName'], slots, size)
+                         for key, (slots, size) in weights.items()]
+            completed = [(title, slots, size) for title, slots, size in completed if title in tabs]
             participants, goal_rows, *history = reader.values(SHEET_ID, [
                 "'Участники'!A2:C", f"{_quote(week['sheetName'])}!B2",
-                *(f'{_quote(title)}!A8:C' for title in titles),
+                *(f'{_quote(title)}!A8:C' for title, _, _ in completed),
             ])
 
         active = {str(row[0]).strip() for row in participants if row and str(row[0]).strip()
                   and (len(row) < 3 or str(row[2]).strip().lower() != 'выбыл')}
         goal = _number(goal_rows[0][0]) if goal_rows and goal_rows[0] else 0
         facts = {}
-        for rows in history:
+        for rows, (_, slots, size) in zip(history, completed):
             weekly = {}
             duplicates = set()
             for row in rows:
@@ -548,7 +545,7 @@ def weekly_artifact_bonus_names(week):
                     elif name in active:
                         weekly[name] = _number(row[2])
             for name in weekly.keys() - duplicates:
-                facts.setdefault(name, []).append(weekly[name])
+                facts.setdefault(name, []).extend([weekly[name] / size] * slots)
 
         # Compare before rounding to the one decimal shown in the statistics.
         eligible = frozenset(name for name, values in facts.items()

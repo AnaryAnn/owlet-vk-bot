@@ -8,7 +8,7 @@ import time
 import logging
 from datetime import date, timedelta
 
-from sheets_api import _session, _quote, _number, current_week, SHEET_ID
+from sheets_api import _session, _quote, _number, current_week, period_for, SHEET_ID
 from website_store import ArtifactLockBusy, Sheets, ARTIFACTS_ID, append, update, save_report, artifact_drop, stamp
 
 
@@ -99,9 +99,7 @@ def stats_get(data=None):
             return dict(success=True, vkId=str(data.get('vkId', '')), name=names[0] if len(names) == 1 else None)
         week = current_week()
         if data.get('week') == 'previous':
-            start = date.fromisoformat(week['start']) - timedelta(days=7); end = start + timedelta(days=6)
-            week = dict(start=start.isoformat(), end=end.isoformat(), startDisplay=start.strftime('%d.%m.%Y'),
-                endDisplay=end.strftime('%d.%m.%Y'), sheetName=f'{start:%d.%m}-{end:%d.%m.%y}')
+            week = period_for(date.fromisoformat(week['start']) - timedelta(days=1))
         elif data.get('week', 'current') != 'current':
             raise ValueError('Неделя должна быть current или previous')
         if week['sheetName'] not in api.tabs(SHEET_ID):

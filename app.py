@@ -1640,7 +1640,7 @@ def handle_private_report(peer_id, text, message, event_id):
 
 def send_private_progress(peer_id, event_id):
     from datetime import date
-    from sheets_api import read_stats_history
+    from sheets_api import period_for, read_stats_history
     from personal_quests import calculate
 
     random_id = f'private-progress:{peer_id}:{event_id}' if event_id else None
@@ -1659,9 +1659,13 @@ def send_private_progress(peer_id, event_id):
         data = []
         first_week = date(2026, 9, 29)
         lines = ['📈 Мой прогресс · с 29.09.2026']
-        for offset in range((current - first_week).days // 7, -1, -1):
-            start = current - timedelta(weeks=offset)
+        start = first_week
+        while start <= current:
+            period = period_for(start)
+            end = date.fromisoformat(period['end'])
             label = start.strftime('%d.%m')
+            if (end - start).days > 6:
+                label += '–' + end.strftime('%d.%m')
             records = weeks.get(start.isoformat(), {}).get('records', [])
             matches = [record for record in records if record['name'].casefold() == name.casefold()]
             if len(matches) > 1:
@@ -1670,7 +1674,8 @@ def send_private_progress(peer_id, event_id):
             plan = report.get('plan') if report.get('planEntered') else None
             fact = report.get('fact') if report.get('factEntered') else None
             data.append((label, plan, fact))
-            suffix = ' (текущая)' if offset == 0 else ''
+            suffix = ' (текущая)' if start == current else ''
+            start = end + timedelta(days=1)
             if plan is None and fact is None:
                 lines.append(f'{label}{suffix} · нет отчёта')
             else:
