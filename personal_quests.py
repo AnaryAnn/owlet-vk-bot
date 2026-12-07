@@ -7,7 +7,7 @@ import re
 import time
 import uuid
 from collections import Counter
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from statistics import mean, median
 
@@ -445,9 +445,14 @@ def handle_message(message, send):
         changed_note = '🦉 Сложность изменена.\n\n' if action == 'change' else ''
         story = CATALOG[quest['story']]
         progress = math.floor(100 * fact / quest['target'])
+        completion = ''
+        if quest['status'] == 'active' and fact >= quest['target']:
+            reward_day = date.fromisoformat(quest['end']) + timedelta(days=1)
+            completion = (f'\n\n🎉 Отличная работа, сычик! Ты выполнил личный квест! '
+                          f'Награда придёт в личку во вторник, {reward_day:%d.%m}, после подведения итогов.')
         inline(f"{changed_note}🦉 «{story['title']}»\n{story['intro']}\n\n"
                f"Твоя цель до конца недели: {mouse_count(quest['target'])}.\n"
-               f"Прогресс: {fact:g} из {quest['target']:g} ({progress}%).",
+               f"Прогресс: {fact:g} из {quest['target']:g} ({progress}%).{completion}",
                [button('Сменить сложность', pq='change_menu', week=week['start'], attempt=used)]
                if quest['status'] == 'active' and used < MAX_DIFFICULTY_CHANGES else [])
     except ValueError as exc:
