@@ -406,14 +406,20 @@ def build_digest(messages):
     }
 
     # The router covers availability changes without keeping stale free model IDs.
-    models = ("google/gemma-4-26b-a4b-it:free", "openrouter/free")
+    models = ("google/gemma-4-31b-it:free", "openrouter/free", "openrouter/free")
     last_error = None
 
     for attempt, model in enumerate(models, start=1):
         try:
             body = dict(request_body, model=model)
-            if model != "openrouter/free":
-                body["reasoning"] = {"effort": "none"}
+            body["reasoning"] = {"effort": "none"}
+            if attempt == len(models):
+                body["max_tokens"] = 8192
+                body["messages"] = [
+                    {"role": "system", "content": system_prompt +
+                        "\nДля этой попытки достаточно 3–4 коротких пунктов без вступления и финальной реплики."},
+                    request_body["messages"][1],
+                ]
             print(
                 f"OPENROUTER ATTEMPT {attempt}/{len(models)} model={model}",
                 flush=True,
@@ -426,7 +432,7 @@ def build_digest(messages):
                     "Content-Type": "application/json",
                 },
                 json=body,
-                timeout=12,
+                timeout=(4, 16),
             )
 
             if response.status_code == 429:
