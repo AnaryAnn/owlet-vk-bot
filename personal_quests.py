@@ -330,8 +330,16 @@ def handle_message(message, send):
     if text != 'квест' and action not in ('offer', 'accept', 'cancel_offer', 'cancel', 'hemstitch', 'hemstitch_apply', 'change_menu', 'change_offer', 'change'):
         return False
 
-    def inline(text, buttons):
+    def inline(text, buttons, attachment=None):
         keyboard = {'inline': True, 'buttons': [[item] for item in buttons]} if buttons else None
+        if attachment:
+            try:
+                send(peer, text, keyboard=keyboard, attachment=attachment)
+                return
+            except RuntimeError as exc:
+                if not str(exc).startswith('VK messages.send error:'):
+                    raise
+                logging.warning('PERSONAL_QUEST_PHOTO_REJECTED')
         send(peer, text, keyboard=keyboard)
 
     try:
@@ -444,6 +452,8 @@ def handle_message(message, send):
         used = quest.get('difficulty_changes', 0)
         changed_note = '🦉 Сложность изменена.\n\n' if action == 'change' else ''
         story = CATALOG[quest['story']]
+        photo = str(story.get('vk_photo') or '').strip()
+        match = re.fullmatch(r'(?:https://(?:m\.)?vk\.(?:com|ru)/)?(photo-?\d+_\d+(?:_[\w-]+)?)(?:[?#][^\s]*)?', photo)
         progress = math.floor(100 * fact / quest['target'])
         completion = ''
         if quest['status'] == 'active' and fact >= quest['target']:
@@ -454,7 +464,8 @@ def handle_message(message, send):
                f"Твоя цель до конца недели: {mouse_count(quest['target'])}.\n"
                f"Прогресс: {fact:g} из {quest['target']:g} ({progress}%).{completion}",
                [button('Сменить сложность', pq='change_menu', week=week['start'], attempt=used)]
-               if quest['status'] == 'active' and used < MAX_DIFFICULTY_CHANGES else [])
+               if quest['status'] == 'active' and used < MAX_DIFFICULTY_CHANGES else [],
+               attachment=match[1] if match else None)
     except ValueError as exc:
         send(peer, f'🦉 {exc}', keyboard=menu())
     except (Busy, Uncertain):
