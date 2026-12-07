@@ -564,7 +564,7 @@ def split_vk_message(text, limit=3900):
     return parts
 
 
-def vk_send(peer_id, text, attachment=None, keyboard=None, random_id=None):
+def vk_send(peer_id, text, attachment=None, keyboard=None, random_id=None, *, bold_last_line=False):
     chunks = split_vk_message(text)
     last_result = None
 
@@ -584,14 +584,28 @@ def vk_send(peer_id, text, attachment=None, keyboard=None, random_id=None):
         if attachment and index == 0:
             data["attachment"] = attachment
 
-        r = requests.post(
-            "https://api.vk.com/method/messages.send",
-            data=data,
-            timeout=15,
-        )
-        r.raise_for_status()
+        if bold_last_line and index == len(chunks) - 1:
+            line_start = chunk.rfind("\n") + 1
+            if line_start < len(chunk):
+                data["v"] = "5.245"
+                data["format_data"] = json.dumps({"version": 1, "items": [{
+                    "type": "bold",
+                    "offset": len(chunk[:line_start].encode("utf-16-le")) // 2,
+                    "length": len(chunk[line_start:].encode("utf-16-le")) // 2,
+                }]})
 
-        result = r.json()
+        def send_chunk():
+            response = requests.post("https://api.vk.com/method/messages.send", data=data, timeout=15)
+            response.raise_for_status()
+            return response.json()
+
+        result = send_chunk()
+        error = result.get("error") or {}
+        if "format_data" in data and error.get("error_code") in (3, 8, 100):
+            app.logger.warning("VK_STATS_FORMAT_REJECTED code=%s", error["error_code"])
+            data.pop("format_data")
+            data["v"] = "5.199"
+            result = send_chunk()
         if result.get("error"):
             raise RuntimeError(
                 "VK messages.send error: " +
@@ -1228,7 +1242,7 @@ def send_weekly_stats(peer_id):
             attachment = upload_chart(peer_id, VK_TOKEN, chart)
     except Exception as exc:
         app.logger.warning("STATS_CHART_FAILED error_type=%s", type(exc).__name__)
-    result = vk_send(peer_id, message, attachment=attachment)
+    result = vk_send(peer_id, message, attachment=attachment, bold_last_line=True)
     app.logger.warning("WEEKLY_STATS_REPLY_SENT peer_id=%s chart=%s", peer_id, bool(attachment))
     return result
 
