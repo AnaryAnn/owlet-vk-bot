@@ -1760,10 +1760,15 @@ def process_vk_event(data):
                     trace.step('reminder_done')
                 elif ' '.join(text.casefold().split()) == 'мой прогресс':
                     send_private_progress(int(peer_id), event_id)
+                elif personal_quests.handle_message(msg, vk_send):
+                    trace.step('quest_handled')
+                elif ' '.join(text.casefold().split()) == 'принять квест':
+                    trace.step('quest_accept_missing_payload')
+                    vk_send(int(peer_id), '🦉 Не удалось прочитать данные кнопки. Открой «Квест» и выбери сложность заново.',
+                            keyboard=card_exchange.menu())
                 elif (not card_exchange.send_welcome(msg, event_id, vk_send)
                         and not card_gifts.handle_message(msg, event_id, vk_send, VK_TOKEN)
                         and not handle_private_report(int(peer_id), text, msg, event_id)
-                        and not personal_quests.handle_message(msg, vk_send)
                         and not card_exchange.handle_message(msg, vk_send, VK_TOKEN)):
                     admin_publish.handle_message(msg, vk_send, VK_TOKEN)
             else:
