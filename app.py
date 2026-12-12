@@ -20,7 +20,6 @@ import stats_startup
 from flask import Flask, request, Response, jsonify
 from quest_engine import tick as quest_tick
 from quest_milestones import send_milestones
-from report_comments import append_overplan_comment
 from report_trace import ReportTrace
 import native_storage
 from website_store import check_artifact_lock
@@ -905,7 +904,6 @@ def send_report_confirmation_background(
         f"🦉 Данные сохранены!\n{name}: "
         f"план {plan} 🐭, факт {fact} 🐭"
     )
-    message = append_overplan_comment(message, plan, fact, report_id)
     report_diag(report_id, "vk_send_start", started, has_attachment=False)
     confirmation = vk_send_reliable(peer_id, message, attempts=6, random_id=random_id)
     report_diag(report_id, "vk_send_done", started)
