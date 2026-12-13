@@ -147,7 +147,7 @@ def save_choice(peer, week, payload, name, reference_fact, fact):
                 raise ValueError('Квест недоступен. Открой меню заново.')
             _, increment, _ = LEVELS[level]
             target = max(reference_fact, fact) + increment
-            if payload.get('target') != target:
+            if (payload['pq'] == 'accept' or 'target' in payload) and payload.get('target') != target:
                 return None
             recent = [q['story'] for _, _, q in records if q['peer'] == peer][-3:]
             quest = dict(peer=peer, name=name, week=week['start'], end=week['end'],
@@ -424,28 +424,20 @@ def handle_message(message, send):
                 level = payload.get('level')
                 if level not in LEVELS:
                     raise ValueError('Выбери сложность в меню «Квест».')
-                label, increment, rarity = LEVELS[level]
-                target = max(reference_fact, fact) + increment
-                if action == 'accept':
-                    quest = save_choice_with_retry(peer, week, payload, people[0], reference_fact, fact, send)
-                if not quest:
-                    changed = 'Цель обновилась. Проверь её и подтверди снова.\n\n' if action == 'accept' else ''
-                    inline(f'{changed}{label} квест · {mouse_count(target)} до {week["endDisplay"]}\n'
-                           f'Награда за успех: {REWARD_COUNT} карточки · {rarity}.\n\n{HONESTY}',
-                           [button('Принять квест', pq='accept', week=week['start'], level=level, target=target,
-                                   attempt=used, hemstitch_week=adjusted_week)])
-                    return True
-            else:
+                quest = save_choice_with_retry(peer, week, payload, people[0], reference_fact, fact, send)
+            if not quest:
+                changed = 'Цель обновилась. Выбери сложность по новой цели.\n\n' if action in ('offer', 'accept') else ''
                 base = max(reference_fact, fact)
                 adjusted_note = 'Вычел 110 мышей за мережку из расчёта нормы.\n\n' if adjusted_week else ''
                 buttons = [
                     button(f'{label} · {mouse_count(base + increment)}', pq='offer', week=week['start'],
-                           level=level, attempt=used, hemstitch_week=adjusted_week)
+                           level=level, target=base + increment, attempt=used, hemstitch_week=adjusted_week)
                     for level, (label, increment, _) in LEVELS.items()
                 ]
                 if not adjusted_week:
                     buttons.append(button('Это слишком сложно!', pq='hemstitch', week=week['start'], attempt=used))
-                inline(f'{adjusted_note}🦉 Выбери личный квест до {week["endDisplay"]}.\nОриентир по прошлым неделям: {reference_fact:g} · текущий: {fact:g}.',
+                inline(f'{changed}{adjusted_note}🦉 Выбери личный квест до {week["endDisplay"]}.\n'
+                       f'Ориентир по прошлым неделям: {reference_fact:g} · текущий: {fact:g}.\n\n{HONESTY}',
                        buttons)
                 return True
 
@@ -454,6 +446,7 @@ def handle_message(message, send):
         story = CATALOG[quest['story']]
         photo = str(story.get('vk_photo') or '').strip()
         match = re.fullmatch(r'(?:https://(?:m\.)?vk\.(?:com|ru)/)?(photo-?\d+_\d+(?:_[\w-]+)?)(?:[?#][^\s]*)?', photo)
+        rarity = LEVELS[quest['level']][2]
         progress = math.floor(100 * fact / quest['target'])
         completion = ''
         if quest['status'] == 'active' and fact >= quest['target']:
@@ -462,6 +455,7 @@ def handle_message(message, send):
                           f'Награда придёт в личку во вторник, {reward_day:%d.%m}, после подведения итогов.')
         inline(f"{changed_note}🦉 «{story['title']}»\n{story['intro']}\n\n"
                f"Твоя цель до конца недели: {mouse_count(quest['target'])}.\n"
+               f"Награда за успех: {REWARD_COUNT} карточки · {rarity}.\n"
                f"Прогресс: {fact:g} из {quest['target']:g} ({progress}%).{completion}",
                [button('Сменить сложность', pq='change_menu', week=week['start'], attempt=used)]
                if quest['status'] == 'active' and used < MAX_DIFFICULTY_CHANGES else [],
