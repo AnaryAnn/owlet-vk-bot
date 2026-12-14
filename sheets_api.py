@@ -18,6 +18,7 @@ from google.oauth2 import service_account
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
 SHEET_ID = os.environ.get("STATS_SPREADSHEET_ID", "1S1tcMNZj84rLAQi_zPrPT-yxP0b6OYXHpo-JLbbbH60")
 TIMEZONE = os.environ.get("STATS_TIMEZONE", "Europe/Moscow")
+HISTORY_BATCH_WEEKS = 4
 
 
 def bounds(a1):
@@ -45,7 +46,7 @@ def grid_ranges(payload, ranges, formatted=False):
         title, r0, c0, r1, c1 = bounds(a1)
         if title not in sheets:
             raise ValueError('Requested sheet is missing from Google response')
-        cells = {}
+        rows = []
         for block in sheets[title].get('data', []):
             for row_offset, row in enumerate(block.get('rowData', [])):
                 r = block.get('startRow', 0) + row_offset
@@ -66,15 +67,16 @@ def grid_ranges(payload, ranges, formatted=False):
                         value = value['boolValue']
                     else:
                         value = ''
-                    if value != '':
-                        cells[r, c] = value
-        rows = []
-        if cells:
-            for r in range(r0, max(r for r, _ in cells) + 1):
-                row = [cells.get((r, c), '') for c in range(c0, c1)]
-                while row and row[-1] == '':
-                    row.pop()
-                rows.append(row)
+                    if value == '':
+                        continue
+                    index = r - r0
+                    if index >= len(rows):
+                        rows.extend([] for _ in range(index + 1 - len(rows)))
+                    output_row = rows[index]
+                    offset = c - c0
+                    if offset >= len(output_row):
+                        output_row.extend([''] * (offset + 1 - len(output_row)))
+                    output_row[offset] = value
         output.append({'range': a1, 'values': rows})
     return output
 
@@ -268,7 +270,7 @@ def _history_week(title):
 
 
 def read_stats_history():
-    """Только чтение: список недель и их отчёты, пакетами по 40 листов."""
+    """Только чтение: список недель и их отчёты, небольшими пакетами."""
     with _session() as session:
         base = f'https://sheets.googleapis.com/v4/spreadsheets/{SHEET_ID}'
         response = read_response(session, base, params={'fields': 'sheets.properties.title'}, timeout=25)
@@ -277,8 +279,8 @@ def read_stats_history():
                  if (w := _history_week(sheet.get('properties', {}).get('title', '')))]
         weeks = sorted((w for w in weeks if w['weekStart'] <= current_week()['start']),
                        key=lambda w: w['weekStart'])
-        for offset in range(0, len(weeks), 40):
-            batch = weeks[offset:offset + 40]
+        for offset in range(0, len(weeks), HISTORY_BATCH_WEEKS):
+            batch = weeks[offset:offset + HISTORY_BATCH_WEEKS]
             ranges = [f"{_quote(w['sheetName'])}!{cells}" for w in batch for cells in ('B2', 'A8:D')]
             values = read_value_ranges(session, SHEET_ID, ranges, formatted=True)
             if len(values) != len(ranges):
