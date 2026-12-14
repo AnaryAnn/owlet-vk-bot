@@ -1603,7 +1603,7 @@ def process_quest_vote_callback(event):
 
 def handle_private_report(peer_id, text, message, event_id):
     if ' '.join(text.casefold().split()) == 'внести данные':
-        prompt = '🦉 Пришли план и факт через запятую. Например: 30, 17.'
+        prompt = '🦉 Пришли план и факт через запятую. Например, «30, 17» или «Робосычик 30, 17».'
         try:
             stats = google_get({'action': 'stats'})
             if not stats.get('success'):
@@ -1622,7 +1622,7 @@ def handle_private_report(peer_id, text, message, event_id):
             app.logger.warning('PRIVATE_REPORT_PREVIEW_FAILED', exc_info=True)
         vk_send(peer_id, prompt, keyboard=card_exchange.menu())
         return True
-    pair = PAIR_RE.fullmatch(text)
+    pair = PAIR_RE.fullmatch(text) or PLAIN_REPORT_RE.fullmatch(text)
     if not pair:
         return False
 
@@ -2295,7 +2295,7 @@ def resolve_failed_report_messages(entries):
             else:
                 if sender != peer:
                     continue
-                pair = PAIR_RE.fullmatch(text)
+                pair = PAIR_RE.fullmatch(text) or PLAIN_REPORT_RE.fullmatch(text)
             if not pair:
                 continue
             values = list(map(int, pair.groups()))
