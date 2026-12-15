@@ -173,13 +173,10 @@ def promo_reward(api, peer, name, rarity, digest, journal_id):
              and str(row[0]).strip() == str(peer) and count(row[5]) > 0}
     candidates = {valid_id(row[0]): row for row in catalog
                   if len(row) >= 3 and valid_id(row[0]) and rarity_key(row[1]) == rarity}
-    missing = list(candidates.keys() - owned)
     if not candidates:
         raise ValueError('В каталоге нет карточек указанной редкости.')
-    if not missing:
-        raise ValueError('У тебя уже есть все карточки этой редкости. Промокод остался доступен.')
-
-    card = SystemRandom().choice(missing)
+    missing = [card for card in candidates if card not in owned]
+    card = SystemRandom().choice(missing or list(candidates))
     row = candidates[card]
     photo = str(row[4]).strip() if len(row) > 4 else ''
     now = stamp()
@@ -189,7 +186,8 @@ def promo_reward(api, peer, name, rarity, digest, journal_id):
     recipient = inventory_rows(inventory, peer, card)
     if recipient:
         index, old = recipient[0]
-        award = update(inventory_id, index, 5, [1, old[6] or now, now])
+        copies = quantities(recipient)
+        award = update(inventory_id, index, 5, [copies[0] + 1, old[6] or now, now])
     else:
         award = append(inventory_id, [str(peer), name, str(card), reward['name'], reward['rarity'], 1, now, now])
     # Commit the card and the one-time claim together. A retry can finish the
