@@ -477,8 +477,14 @@ RARITIES = [('обычный', 65, '⚪'), ('необычный', 22, '🟢'),
 
 
 def artifact_chance(plan, fact, now=None):
-    base = .20 if fact >= plan else .10
     now = now or datetime.now(timezone.utc)
+    local_date = now.astimezone(ZoneInfo(TIMEZONE)).date()
+    first_increase = date(2026, 12, 29)
+    season_end = date(2027, 4, 26)
+    days_since_start = (min(local_date, season_end) - first_increase).days
+    increases = max(0, days_since_start // 7 + 1)
+    base_thousandths = 200 if fact >= plan else 100
+    base = (base_thousandths + 15 * increases) / 1000
     end_setting = os.environ.get('ARTIFACT_BOOST_UNTIL')
     try:
         if end_setting is None:
