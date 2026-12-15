@@ -1,19 +1,31 @@
-"""One-time duplicate-card gifts redeemed in private VK messages."""
+"""One-time card gifts and spreadsheet promos redeemed in private VK messages."""
 import hashlib
 import hmac
 import json
 import logging
+from random import SystemRandom
 import re
 import time
 from threading import Lock
 
-from card_exchange import button, menu
+from card_exchange import button, menu, rarity_key
 from native_storage import stats_get
 from native_treasury import count, read, valid_id
 from sheets_api import _session
 from website_store import ARTIFACTS_ID, Busy, Sheets, Uncertain, append, stamp, update
 
 TAB = '_CardGifts'
+PROMO_BOOK = '1T35iKpzpIdfn1RU8pUTxWm9bAl1tI7Klm2HLl0io7CA'
+PROMO_TAB = 'Промокоды'
+PROMO_LOG = '_CardPromos'
+DATE_HEADER = 'Дата использования'
+PROMO_RARITIES = {
+    'обычная': 'обычный',
+    'необычная': 'необычный',
+    'редкая': 'редкий',
+    'эпическая': 'эпический',
+    'легендарная': 'легендарный',
+}
 _WAITING_FOR_CODE = {}
 _WAITING_LOCK = Lock()
 _MENU_COMMANDS = {'меню', 'начать', 'моя коллекция', 'обмен', 'внести данные', 'квест', 'мой прогресс', 'подарить повтор'}
@@ -128,8 +140,95 @@ def redeem(peer, name, digest):
             return gift
 
 
+def participant_name(peer):
+    people = stats_get({'action': 'participants'})['participants']
+    names = {p['name'] for p in people if str(p.get('vkId')) == str(peer)
+             and str(p.get('status')).strip().casefold() != 'выбыл'}
+    if len(names) != 1:
+        raise ValueError('Карточку могут получить участники охоты с привязанным VK-профилем.')
+    return names.pop()
+
+
+def promo_row(api, digest):
+    rows = api.values(PROMO_BOOK, [f"'{PROMO_TAB}'!A:D"], formatted=True)[0]
+    if not rows or rows[0][:3] != ['Промокод', 'Тип карточек', 'Статус']:
+        raise RuntimeError('Unexpected promo sheet headers')
+    header = rows[0][3] if len(rows[0]) > 3 else ''
+    if header not in ('', DATE_HEADER):
+        raise RuntimeError('Promo date column is already in use')
+    matches = [(index, row + [''] * (4 - len(row)))
+               for index, row in enumerate(rows[1:], 1)
+               if row and code_hash(str(row[0]).strip()) == digest]
+    if len(matches) > 1:
+        raise ValueError('Этот промокод нельзя погасить. Обратись к организатору.')
+    if not matches:
+        raise ValueError('Промокод не найден.')
+    index, row = matches[0]
+    return index, row, header
+
+
+def promo_reward(api, peer, name, rarity, digest, journal_id):
+    inventory, catalog = api.values(ARTIFACTS_ID, ["'Инвентарь'!A2:H", "'Артефакты'!A2:F"])
+    owned = {valid_id(row[2]) for row in inventory if len(row) >= 6
+             and str(row[0]).strip() == str(peer) and count(row[5]) > 0}
+    candidates = {valid_id(row[0]): row for row in catalog
+                  if len(row) >= 3 and valid_id(row[0]) and rarity_key(row[1]) == rarity}
+    if not candidates:
+        raise ValueError('В каталоге нет карточек указанной редкости.')
+    missing = [card for card in candidates if card not in owned]
+    card = SystemRandom().choice(missing or list(candidates))
+    row = candidates[card]
+    photo = str(row[4]).strip() if len(row) > 4 else ''
+    now = stamp()
+    reward = dict(recipient=peer, card=card, name=str(row[2]), rarity=str(row[1]), redeemed_at=now,
+                  photo=photo if re.fullmatch(r'photo-?\d+_\d+(?:_[\w-]+)?', photo) else '')
+    inventory_id = api.tabs(ARTIFACTS_ID)['Инвентарь']['sheetId']
+    recipient = inventory_rows(inventory, peer, card)
+    if recipient:
+        index, old = recipient[0]
+        copies = quantities(recipient)
+        award = update(inventory_id, index, 5, [copies[0] + 1, old[6] or now, now])
+    else:
+        award = append(inventory_id, [str(peer), name, str(card), reward['name'], reward['rarity'], 1, now, now])
+    # Commit the card and the one-time claim together. A retry can finish the
+    # status update in the other workbook without granting a second card.
+    api.batch(ARTIFACTS_ID, [award, append(journal_id, [digest, json.dumps(reward, ensure_ascii=False)])])
+    return reward
+
+
+def redeem_promo(peer, name, digest):
+    with _session(write=True) as session:
+        api = Sheets(session)
+        with api.locked(ARTIFACTS_ID):
+            index, row, header = promo_row(api, digest)
+            log = api.tabs(ARTIFACTS_ID).get(PROMO_LOG)
+            found = locate(api.values(ARTIFACTS_ID, [f"'{PROMO_LOG}'!A2:B"])[0], digest) if log else None
+            reward = found[1] if found else None
+            status = row[2].strip().casefold()
+            if status == 'использован' and (not reward or row[3]):
+                raise ValueError('Промокод уже использован.')
+            if not reward:
+                if status != 'выдан':
+                    raise ValueError('Этот промокод сейчас нельзя погасить.')
+                if row[3]:
+                    raise ValueError('Этот промокод нельзя погасить. Обратись к организатору.')
+                journal_id = api.ensure_tab(ARTIFACTS_ID, PROMO_LOG, ['code_hash', 'reward_json'])
+                rarity = rarity_key(row[1])
+                reward = promo_reward(api, peer, name, PROMO_RARITIES.get(rarity, rarity), digest, journal_id)
+                index, _, header = promo_row(api, digest)
+            sheet = api.tabs(PROMO_BOOK)[PROMO_TAB]['sheetId']
+            writes = [update(sheet, index, 2, ['Использован', reward['redeemed_at'].split()[0]])]
+            if not header:
+                writes.append(update(sheet, 0, 3, [DATE_HEADER]))
+            api.batch(PROMO_BOOK, writes)
+            if reward['recipient'] != peer:
+                raise ValueError('Промокод уже использован.')
+            return reward
+
+
 def handle_message(message, event_id, send, secret):
-    text = ' '.join(str(message.get('text') or '').casefold().split())
+    raw = str(message.get('text') or '').strip()
+    text = ' '.join(raw.casefold().split())
     peer = int(message['peer_id'])
     payload = message.get('payload') or {}
     try:
@@ -156,7 +255,7 @@ def handle_message(message, event_id, send, secret):
         if text == 'у меня есть промокод':
             with _WAITING_LOCK:
                 _WAITING_FOR_CODE[peer] = time.monotonic() + 300
-            send(peer, '🎁 Пришли подарочный промокод целиком.', keyboard=menu())
+            send(peer, '🎁 Пришли промокод целиком.', keyboard=menu())
         elif text == 'подарить повтор':
             cards = read('collection', str(peer))['personal']['cards']
             duplicates = [card for card in cards if card['count'] >= 2]
@@ -179,12 +278,7 @@ def handle_message(message, event_id, send, secret):
             digest = payload.get('code_hash')
             if not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
                 raise ValueError('Некорректный промокод.')
-            people = stats_get({'action': 'participants'})['participants']
-            names = {p['name'] for p in people if str(p.get('vkId')) == str(peer)
-                     and str(p.get('status')).strip().casefold() != 'выбыл'}
-            if len(names) != 1:
-                raise ValueError('Подарок могут получить участники охоты с привязанным VK-профилем.')
-            gift = redeem(peer, names.pop(), digest)
+            gift = redeem(peer, participant_name(peer), digest)
             send(peer, f"🎁 Подарок принят: карточка №{gift['card']} «{gift['name']}».",
                  attachment=gift.get('photo') or None, keyboard=menu(), random_id=f'gift-redeem:{digest}')
         elif match:
@@ -193,6 +287,13 @@ def handle_message(message, event_id, send, secret):
                 gift = check_gift(locate(journal(Sheets(session)), digest), peer)
             send(peer, f"🎁 Принять карточку №{gift['card']}?",
                  keyboard={'inline': True, 'buttons': [[button('Принять подарок', gift='redeem', code_hash=digest)]]})
+        elif awaiting_code and raw and not looks_like_code:
+            digest = code_hash(raw)
+            reward = redeem_promo(peer, participant_name(peer), digest)
+            with _WAITING_LOCK:
+                _WAITING_FOR_CODE.pop(peer, None)
+            send(peer, f"🎁 Промокод погашен. Твоя карточка №{reward['card']} «{reward['name']}».",
+                 attachment=reward.get('photo') or None, keyboard=menu(), random_id=f'card-promo:{digest}')
         else:
             raise ValueError('Неверный формат промокода. Скопируй код целиком, начиная с «СЫЧ-».')
     except ValueError as exc:
@@ -201,5 +302,5 @@ def handle_message(message, event_id, send, secret):
         send(peer, '🦉 Таблица сейчас занята. Повтори запрос или нажми ту же кнопку чуть позже.', keyboard=menu())
     except Exception:
         logging.exception('CARD_GIFT_FAILED')
-        send(peer, '🦉 Сейчас подарки недоступны. Попробуй чуть позже.', keyboard=menu())
+        send(peer, '🦉 Сейчас операция с карточками недоступна. Попробуй чуть позже.', keyboard=menu())
     return True
