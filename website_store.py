@@ -507,8 +507,12 @@ def artifact_chance(plan, fact, now=None):
 
 
 def log_artifact_result(report_id, result, *, replayed=False):
-    outcome = 'catalog_error' if result.get('error') else (
-        'dropped' if result.get('dropped') else 'not_dropped')
+    if result.get('reason') == 'cooldown':
+        outcome = 'cooldown'
+    elif result.get('error'):
+        outcome = 'catalog_error'
+    else:
+        outcome = 'dropped' if result.get('dropped') else 'not_dropped'
     logging.warning('ARTIFACT_ROLL_RESULT report_id=%s outcome=%s chance=%s card_id=%s replayed=%s',
                     report_id, outcome, result.get('chance'),
                     (result.get('artifact') or {}).get('id'), replayed)
@@ -570,11 +574,26 @@ def artifact_drop(api, report, rng=None):
         log_id = api.ensure_tab(ARTIFACTS_ID, '_ArtifactDrops',
             ['report_id', 'timestamp', 'vk_id', 'name', 'plan', 'fact', 'chance', 'result_json'])
         logs = api.values(ARTIFACTS_ID, ["'_ArtifactDrops'!A2:H"])[0]
-        for row in logs:
+        last_roll = None
+        stats_timezone = ZoneInfo(TIMEZONE)
+        for row in reversed(logs):
             if row and row[0] == report['requestId']:
                 result = json.loads(row[7])
                 log_artifact_result(report['requestId'], result, replayed=True)
                 return result
+            if last_roll is None and len(row) >= 8 and str(row[2]).strip() == str(report['vkId']):
+                if json.loads(row[7]).get('attempted', True):
+                    last_roll = datetime.strptime(row[1], '%d.%m.%Y %H:%M:%S')
+                    last_roll = last_roll.replace(tzinfo=stats_timezone).astimezone(timezone.utc)
+
+        now = datetime.now(timezone.utc)
+        roll_timestamp = now.astimezone(stats_timezone).strftime('%d.%m.%Y %H:%M:%S')
+        if last_roll is not None and (now - last_roll).total_seconds() < 3600:
+            result = {'success': True, 'attempted': False, 'dropped': False, 'reason': 'cooldown'}
+            api.batch(ARTIFACTS_ID, [append(log_id, [report['requestId'], roll_timestamp, report['vkId'],
+                report['name'], report['plan'], report['fact'], '', json.dumps(result, ensure_ascii=False)])])
+            log_artifact_result(report['requestId'], result)
+            return result
         result = {'success': True, 'attempted': True, 'dropped': False, 'chance': chance}
         writes = []
         if rng.random() < chance:
@@ -594,7 +613,7 @@ def artifact_drop(api, report, rng=None):
                 and str(r[1]).strip().lower().replace('ё', 'е') == selected[0]]
             if not choices:
                 result['error'] = 'Нет артефактов выбранной редкости'
-                api.batch(ARTIFACTS_ID, [append(log_id, [report['requestId'], stamp(),
+                api.batch(ARTIFACTS_ID, [append(log_id, [report['requestId'], roll_timestamp,
                     report['vkId'], report['name'], report['plan'], report['fact'], chance,
                     json.dumps(result, ensure_ascii=False)])])
                 log_artifact_result(report['requestId'], result)
@@ -620,7 +639,7 @@ def artifact_drop(api, report, rng=None):
                 'rarity': str(a[1]), 'description': str(a[3]) if len(a) > 3 else '',
                 'vkPhoto': str(a[4]) if len(a) > 4 else '', 'quantity': count,
                 'emoji': selected[2], 'duplicate': bool(found)})
-        writes.append(append(log_id, [report['requestId'], stamp(), report['vkId'],
+        writes.append(append(log_id, [report['requestId'], roll_timestamp, report['vkId'],
             report['name'], report['plan'], report['fact'], chance, json.dumps(result, ensure_ascii=False)]))
         api.batch(ARTIFACTS_ID, writes)
         log_artifact_result(report['requestId'], result)
